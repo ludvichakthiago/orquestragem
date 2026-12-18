@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Orquestragem - Dashboard Liquid Glass</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+    
+    <style>
+        :root {
+            --lg-glass-bend: 0.45;
+            --lg-glass-dispersion: 0.4;
+            --lg-blur: 20px;
+            --lg-rim-shine: 0.13;
+            --bg-primary: #0c0c0c;
+            --text-primary: #ffffff;
+            --text-secondary: rgba(255, 255, 255, 0.7);
+            --text-tertiary: rgba(255, 255, 255, 0.5);
+            --accent-green: #10b981;
+            --accent-red: #ef4444;
+            --accent-orange: #f59e0b;
+            --radius-sm: 10px;
+            --radius-md: 16px;
+            --radius-lg: 24px;
+            --glass-bg: rgba(255, 255, 255, 0.1);
+            --glass-border: rgba(255, 255, 255, 0.2);
+            --transition-normal: 300ms cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        
+        body {
+            font-family: 'SF Pro Display', -apple-system, sans-serif;
+            background-color: var(--bg-primary);
+            color: var(--text-primary);
+            min-height: 100vh;
+            overflow-x: hidden;
+        }
+
+        /* Particles */
+        #particles {
+            position: fixed;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            pointer-events: none;
+            z-index: 0;
+        }
+
+        .particle {
+            position: absolute;
+            background: radial-gradient(circle, rgba(255,255,255,0.3) 0%, transparent 70%);
+            border-radius: 50%;
+            opacity: 0.6;
+            animation: float-particle 15s ease-in-out infinite;
+        }
+
+        @keyframes float-particle {
+            0%, 100% { transform: translateY(0) translateX(0) scale(1); }
+            25% { transform: translateY(-30px) translateX(20px) scale(1.1); }
+            50% { transform: translateY(-60px) translateX(-30px) scale(0.9); }
+        }
+
+        /* Header */
+        header {
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            backdrop-filter: blur(var(--lg-blur)) saturate(180%);
+            background: rgba(255, 255, 255, 0.1);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.2);
+            padding: 1rem 2rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 2rem;
+        }
+
+        .logo {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            font-size: 1.25rem;
+            font-weight: 700;
+        }
+
+        .logo-icon {
+            width: 48px; height: 48px;
+            background: linear-gradient(135deg, rgba(16,185,129,0.4) 0%, rgba(59,130,246,0.4) 100%);
+            border-radius: var(--radius-sm);
+            display: flex; align-items: center; justify-content: center;
+            font-size: 1.5rem; color: white;
+        }
+
+        .header-actions {
+            display: flex; gap: 0.75rem;
+        }
+
+        /* Botões */
+        .btn {
+            appearance: none;
+            border: none;
+            background: var(--glass-bg);
+            backdrop-filter: blur(20px);
+            padding: 0.75rem 1.25rem;
+            border-radius: var(--radius-sm);
+            color: var(--text-primary);
+            font-family: inherit;
+            font-size: 0.875rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all var(--transition-normal);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            display: inline-flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .btn:hover { transform: translateY(-1px) scale(1.02); }
+        .btn:active { transform: translateY(0) scale(0.98); }
+        .btn.primary { background: linear-gradient(135deg, rgba(16,185,129,0.4), rgba(59,130,246,0.4)); }
+
+        /* Main layout */
+        main { position: relative; z-index: 1; padding: 2rem; max-width: 1400px; margin: 0 auto; }
+        
+        .dashboard-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
+            gap: 1.5rem;
+            margin-top: 2rem;
+        }
+
+        /* Card Liquid Glass */
+        .card {
+            background: var(--glass-bg);
+            backdrop-filter: blur(var(--lg-blur)) saturate(180%);
+            border-radius: var(--radius-lg);
+            padding: 1.5rem;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            box-shadow: 0 4px 30px rgba(0, 0, 0, 0.3), inset 0 1px 1px rgba(255, 255, 255, 0.2);
+            position: relative;
+            overflow: hidden;
+            transition: all var(--transition-normal);
+        }
+
+        .card:hover { transform: translateY(-3px) scale(1.01); }
+
+        /* Card header */
+        .card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; gap: 0.75rem; }
+
+        .card-title { font-size: 1.25rem; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 0.5rem; }
+
+        .status-badge {
+            padding: 0.375rem 0.75rem;
+            border-radius: 9999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+
+        .status-online { background: rgba(16,185,129,0.2); color: var(--accent-green); border: 1px solid rgba(16,185,129,0.3); animation: pulse-green 2s ease infinite; }
+        .status-offline { background: rgba(239,68,68,0.2); color: var(--accent-red); border: 1px solid rgba(239,68,68,0.3); animation: pulse-red 2s ease infinite; }
+
+        @keyframes pulse-green { 0%, 100% { box-shadow: 0 0 0 0 rgba(16,185,129,0.4); } 50% { box-shadow: 0 0 0 10px rgba(16,185,129,0); } }
+        @keyframes pulse-red { 0%, 100% { box-shadow: 0 0 0 0 rgba(239,68,68,0.4); } 50% { box-shadow: 0 0 0 10px rgba(239,68,68,0); } }
+
+        /* Card content */
+        .card-content { display: flex; flex-direction: column; gap: 1rem; }
+        
+        .metric-row { display: flex; justify-content: space-between; align-items: center; padding: 0.75rem; background: rgba(255, 255, 255, 0.08); border-radius: var(--radius-sm); gap: 1rem; }
+        
+        .metric-label { font-size: 0.75rem; color: var(--text-tertiary); text-transform: uppercase; letter-spacing: 0.05em; }
+        
+        .metric-value { font-size: 1.25rem; font-weight: 700; color: var(--text-primary); }
+
+        /* Botões de ação */
+        .card-actions { display: flex; gap: 0.75rem; margin-top: auto; padding-top: 1rem; }
+        
+        .btn-icon { width: 40px; height: 40px; padding: 0.5rem; border-radius: var(--radius-sm); background: rgba(255, 255, 255, 0.08); display: flex; align-items: center; justify-content: center; font-size: 1.25rem; }
+        .btn-icon:hover { background: rgba(255, 255, 255, 0.15); transform: scale(1.1); }
+
+        /* Loader */
+        .loader { display: inline-block; width: 24px; height: 24px; border: 3px solid rgba(255, 255, 255, 0.3); border-radius: 50%; border-top-color: white; animation: spin 1s linear infinite; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        /* Footer */
+        footer {
+            position: sticky; bottom: 0; z-index: 100;
+            backdrop-filter: blur(var(--lg-blur)) saturate(180%);
+            background: rgba(255, 255, 255, 0.1);
+            border-top: 1px solid rgba(255, 255, 255, 0.2);
+            padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; gap: 2rem;
+        }
+
+        /* Modal */
+        .modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0, 0, 0, 0.7); backdrop-filter: blur(8px) saturate(150%); display: none; align-items: center; justify-content: center; z-index: 1000; opacity: 0; transition: opacity 300ms ease-out; }
+        .modal-overlay.active { display: flex; opacity: 1; }
+        
+        .modal-container { width: 90%; max-width: 600px; background: var(--glass-bg); backdrop-filter: blur(20px) saturate(180%); border-radius: var(--radius-lg); padding: 2rem; border: 1px solid rgba(255, 255, 255, 0.2); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4); }
+        .modal-overlay.active .modal-container { transform: scale(1); }
+
+        /* Loader spinner */
+        @keyframes spin-spinner { to { transform: rotate(360deg); } }
+        
+        .spinner { width: 24px; height: 24px; border: 3px solid rgba(255,255,255,0.3); border-radius: 50%; border-top-color: #fff; animation: spin-spinner 1s linear infinite; display: inline-block; vertical-align: middle; margin-right: 8px; }
+    </style>
+</head>
+<body data-theme="dark">
+
+<div id="particles"></div>
+
+<header>
+    <div class="logo">
+        <div class="logo-icon"><i class="fas fa-robot"></i></div>
+        <span>Orquestragem</span>
+    </div>
+    
+    <div class="header-actions">
+        <button class="btn" id="refreshBtn" aria-label="Atualizar Status"><i class="fas fa-sync-alt"></i> Atualizar Status</button>
+        <button class="btn" id="loginBtn" aria-label="Login GitHub"><i class="fab fa-github"></i> Login OAuth</button>
+        <button class="btn" id="checkAllBtn" aria-label="Verificar Todos"><i class="fas fa-check-circle"></i> Verificar Todos</button>
+        <button class="btn" id="themeToggleBtn" aria-label="Alternar Tema"><i class="fas fa-adjust"></i></button>
+    </div>
+</header>
+
+<main>
+    <h1 style="font-size: 2.5rem; margin-bottom: 0.5rem;">Dashboard de Agentes Autônomos</h1>
+    <p style="text-align: center; color: var(--text-secondary); max-width: 600px; margin: 0 auto;">Sistema híbrido otimizado para uso máximo de agentes locais gratuitos.</p>
+    
+    <div class="dashboard-grid" id="cardsContainer"></div>
+</main>
+
+<footer>
+    <div style="font-size: 0.8125rem; color: var(--text-tertiary);">Status do sistema • Orquestragem v3.0 (Glisse-inspired)</div>
+    <div></div>
+</footer>
+
+<div class="modal-overlay" id="reportModal">
+    <div class="modal-container">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
+            <h2 style="margin: 0;"><i class="fas fa-chart-bar"></i> Relatório do Sistema</h2>
+            <button class="btn" onclick="document.getElementById('reportModal').classList.remove('active')"><i class="fas fa-times"></i></button>
+        </div>
+        <pre id="reportContent" style="font-size: 0.875rem; white-space: pre-wrap; overflow-x: auto;"></pre>
+        <div style="display: flex; gap: 0.75rem; margin-top: 1.5rem;">
+            <button class="btn" id="copyReportBtn"><i class="fas fa-copy"></i> Copiar</button>
+            <button class="btn" onclick="document.getElementById('reportModal').classList.remove('active')">Fechar</button>
+        </div>
+    </div>
+</div>
+
+<script>
+    const config = { ollamaUrl: 'http://localhost:11434' };
+    const state = { agents: { gemma: 'offline', copilot: 'online', replit: 'online' } };
+    
+    // Particles
+    function initParticles() {
+        const container = document.getElementById('particles');
+        for (let i = 0; i < 20; i++) {
+            const p = document.createElement('div');
+            p.className = 'particle';
+            p.style.left = Math.random() * 100 + '%';
+            p.style.top = Math.random() * 100 + '%';
+            p.style.width = (Math.random() * 8 + 2) + 'px';
+            p.style.height = p.style.width;
+            p.style.animationDuration = (Math.random() * 10 + 10) + 's';
+            container.appendChild(p);
+        }
+    }
+
+    // Verificar status do Ollama/Gemma
+    async function checkOllama() {
+        try {
+            const res = await fetch(`${config.ollamaUrl}/api/tags`);
+            if (res.ok) state.agents.gemma = 'online';
+        } catch {}
+        updateCards();
+    }
+
+    // Criar cards
+    function createCards() {
+        const container = document.getElementById('cardsContainer');
+        
+        const agents = [
+            { id: 'gemma', title: 'Gemma (Local)', icon: '<i class="fas fa-database"></i>', desc: 'Modelo local gratuito para inferência CPU/GPU. Armazenamento em D:\\ollama\\models.', statusKey: 'agents.gemma', details: [{l:'Modelo',v:'Gemma 2b-instruct'}, {l:'Contexto',v:'32K'}, {l:'Custo',v:'Grátis'}] },
+            { id: 'copilot', title: 'Copilot (GitHub)', icon: '<i class="fab fa-github"></i>', desc: 'OAuth GitHub sem API key. Builds longos via Replit e análise de código.', statusKey: 'agents.copilot', details: [{l:'Auth',v:'OAuth'}, {l:'Servers',v:'Replit, GitHub'}] },
+            { id: 'replit', title: 'Replit MCP', icon: '<i class="fab fa-replit"></i>', desc: 'Endpoint para builds longos e APIs externas.', statusKey: 'agents.replit', details: [{l:'Endpoint',v:'https://mcp.replit.com'}] }
+        ];
+
+        agents.forEach(agent => {
+            const status = state[agent.statusKey];
+            container.insertAdjacentHTML('beforeend', `
+                <div class="card" id="${agent.id}-card">
+                    <div class="card-header">
+                        <div class="card-title">${agent.icon} ${agent.title}</div>
+                        <div class="status-badge status-${status === 'online' ? 'online' : 'offline'}">${status === 'online' ? 'Online' : 'Offline'}</div>
+                    </div>
+                    <div class="card-content">
+                        <p style="font-size: 0.875rem; color: var(--text-secondary);">${agent.desc}</p>
+                        ${agent.details.map(d => `<div class="metric-row"><div class="metric-label">${d.l}</div><div class="metric-value">${d.v}</div></div>`).join('')}
+                        <div class="card-actions">
+                            ${agent.id === 'gemma' ? '<button class="btn btn-icon primary" onclick="runGemma()" title="Executar Gemma"><i class="fas fa-play"></i></button>' : ''}
+                            ${agent.id === 'copilot' ? '<button class="btn btn-icon" onclick="checkGitHubPRs()" title="Verificar PRs"><i class="fas fa-list-alt"></i></button>' : ''}
+                        </div>
+                    </div>
+                </div>
+            `);
+        });
+
+        initButtonListeners();
+    }
+
+    // Botão refresh
+    document.getElementById('refreshBtn').addEventListener('click', () => {
+        const btn = document.getElementById('refreshBtn');
+        btn.innerHTML = '<div class="spinner"></div> Atualizando...';
+        checkOllama().then(() => { btn.innerHTML = '<i class="fas fa-sync-alt"></i> Atualizar Status'; });
+    });
+
+    // Botão verificar todos
+    document.getElementById('checkAllBtn').addEventListener('click', () => checkOllama());
+
+    // Run Gemma
+    function runGemma() {
+        if (state.agents.gemma === 'online') {
+            alert('Execute no terminal:\nollama run gemma:2b-instruct "Pergunta aqui..."');
+        } else {
+            alert('Ollama precisa ser instalado. Execute setup-gemma.bat');
+        }
+    }
+
+    // Checar GitHub PRs
+    async function checkGitHubPRs() {
+        try {
+            const res = await fetch('https://api.github.com/repos/ludvichakthiago/orquestragem/pulls', { headers: { Accept: 'application/vnd.github+json' } });
+            if (res.ok) alert(`PRs abertos: ${await res.json().length}`);
+        } catch(e) { console.log('GitHub API:', e.message); }
+    }
+
+    // Toggle tema
+    document.getElementById('themeToggleBtn').addEventListener('click', () => {
+        const body = document.body;
+        body.setAttribute('data-theme', body.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+        localStorage.setItem('theme', body.getAttribute('data-theme'));
+    });
+
+    // Inicializar
+    initParticles();
+    createCards();
+    
+    // Auto-refresh a cada 45s
+    setInterval(checkOllama, 45000);
+    
+    console.log('✅ Dashboard Liquid Glass (Glisse-inspired) carregado');
+</script>
+
+</body>
+</html>
