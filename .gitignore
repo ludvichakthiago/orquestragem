@@ -1,0 +1,11 @@
+*
+!*/
+!.gitignore
+!README.md
+!hermes-vram.ps1
+!relatorio.ps1
+!orca-gestor/SKILL.md
+!orca-gestor/scripts/ollama_direto.py
+!src/dashboard_liquid.html
+!dashboard.html
+!dashboard-mobile.html
