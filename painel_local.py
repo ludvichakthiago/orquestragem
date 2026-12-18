@@ -1,0 +1,238 @@
+"""Painel local. Execute python -I -B painel_local.py [--abrir]."""
+
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from time import monotonic
+import webbrowser
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from github_login import get_login_status, handle_login
+
+HOST, PORT = "127.0.0.1", 8765
+ADDRESS = f"{HOST}:{PORT}"
+ORIGIN = f"http://{ADDRESS}"
+REPO = "ludvichakthiago/orquestragem"
+GH = shutil.which("gh")
+ORCA = os.environ.get("ORCA_CLI_COMMAND") or shutil.which("orca")
+if not ORCA and os.environ.get("LOCALAPPDATA"):
+    bundled = Path(os.environ["LOCALAPPDATA"]) / "Programs/orca/resources/bin/orca.exe"
+    if bundled.is_file():
+        ORCA = str(bundled)
+NVIDIA = shutil.which("nvidia-smi")
+TASKLIST = shutil.which("tasklist")
+WORKERS = ThreadPoolExecutor(max_workers=6)
+
+
+def command(program, *args):
+    """Never forward stderr, environment, or raw command output to the client."""
+    if not program:
+        return ""
+    try:
+        result = subprocess.run(
+            [program, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=6, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env={**os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
+                 "GH_HOST": "github.com", "GH_PAGER": "cat"},
+        )
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def github():
+    login = command(GH, "api", "user", "--jq", ".login")
+    if not re.fullmatch(r"[a-zA-Z0-9-]{1,39}", login):
+        return {"login": None, "repo": None, "permission": None}
+    try:
+        info = json.loads(command(GH, "repo", "view", REPO,
+                                 "--json", "nameWithOwner,viewerPermission"))
+        permission = info.get("viewerPermission")
+        if info.get("nameWithOwner") == REPO and permission in {
+                "READ", "TRIAGE", "WRITE", "MAINTAIN", "ADMIN"}:
+            return {"login": login, "repo": REPO, "permission": permission}
+    except (ValueError, AttributeError):
+        pass
+    return {"login": login, "repo": None, "permission": None}
+
+
+def ollama():
+    conn = http.client.HTTPConnection(HOST, 11434, timeout=2)
+    try:
+        conn.request("GET", "/api/ps")
+        response = conn.getresponse()
+        if response.status == 200:
+            models = []
+            for model in json.loads(response.read(1024 * 1024))["models"]:
+                name = model["name"]
+                if not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,128}", name):
+                    continue
+                models.append({"name": name,
+                               "vramMB": round(int(model["size_vram"]) / 1048576),
+                               "context": int(model.get("context_length") or 0)})
+            return {"online": True, "models": models}
+    except (OSError, http.client.HTTPException, KeyError, ValueError, TypeError):
+        pass
+    finally:
+        conn.close()
+    return {"online": False, "models": []}
+
+
+def gpu():
+    output = command(NVIDIA, "--query-gpu=memory.used,memory.total,name",
+                     "--format=csv,noheader,nounits")
+    try:
+        raw_used, raw_total, name = output.splitlines()[0].split(",", 2)
+        used, total = int(raw_used), int(raw_total)
+        if 0 <= used <= total and total:
+            return {"usedMB": used, "totalMB": total,
+                    "name": name.strip().removeprefix("NVIDIA GeForce ")[:50]}
+    except (IndexError, ValueError):
+        pass
+    return None
+
+
+def orca():
+    output = command(ORCA, "agent", "list", "--environment", "local", "--json")
+    # agent list includes messages and titles. Return only known providers and states.
+    names = {"codex", "claude", "hermes", "copilot", "github-copilot", "opencode",
+             "opencode2", "antigravity", "gemini", "cursor"}
+    states = {"working", "queued", "waiting", "blocked", "failed", "done", "idle", "error"}
+    agents = {}
+    try:
+        rows = json.loads(output)["result"]["agents"]
+        for row in sorted(rows, key=lambda item: item.get("updatedAt") or 0, reverse=True):
+            name, state = row.get("agent"), row.get("state")
+            if name in names and (name not in agents or state == "working"):
+                agents[name] = state if state in states else "unknown"
+        return {"online": True, "agents": [
+            {"name": name, "state": state} for name, state in agents.items()
+        ]}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {"online": False, "agents": []}
+
+
+def hermes():
+    output = command(TASKLIST, "/FI", "IMAGENAME eq hermes.exe", "/FO", "CSV", "/NH")
+    return {"online": '"hermes.exe"' in output.lower()}
+
+
+class Snapshot:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = {}
+        self.last_flow = None
+
+    def read(self):
+        with self.lock:
+            flow = get_login_status()
+            if flow.get("state") != self.last_flow and flow.get("state") != "pending":
+                self.cache.pop("github", None)
+            self.last_flow = flow.get("state")
+            pending = {}
+            for probe, ttl in [(github, 60), (ollama, 2), (gpu, 2), (orca, 5), (hermes, 5)]:
+                key = probe.__name__
+                if self.cache.get(key, (0,))[0] <= monotonic():
+                    pending[key] = (WORKERS.submit(probe), ttl)
+            for key, (future, ttl) in pending.items():
+                value = future.result()
+                self.cache[key] = (monotonic() + ttl, value)
+            return {**{key: data for key, (_, data) in self.cache.items()},
+                    "loginFlow": get_login_status()}
+
+
+SNAPSHOT = Snapshot()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'none'; "
+                         "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "img-src 'self' data:; connect-src 'self'; "
+                         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        super().end_headers()
+
+    def respond(self, body, content_type, status):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, payload, status=200):
+        self.respond(json.dumps(payload).encode(), "application/json; charset=utf-8", status)
+
+    def local_request(self, post=False):
+        origins = self.headers.get_all("Origin", [])
+        return (self.headers.get_all("Host") == [ADDRESS]
+                and (origins == [ORIGIN] or (not post and not origins))
+                and self.headers.get("Sec-Fetch-Site") in (None, "none", "same-origin"))
+
+    def do_GET(self):
+        navigation = (self.path in ("/", "/dashboard.html")
+                      and self.headers.get_all("Host") == [ADDRESS]
+                      and self.headers.get("Sec-Fetch-Mode") == "navigate"
+                      and self.headers.get("Sec-Fetch-Dest") == "document")
+        if not self.local_request() and not navigation:
+            self.send_json({"error": "forbidden"}, 403)
+        elif self.path in ("/", "/dashboard.html"):
+            self.respond((ROOT / "dashboard.html").read_bytes(), "text/html; charset=utf-8", 200)
+        elif self.path == "/api/status":
+            self.send_json(SNAPSHOT.read())
+        else:
+            self.send_json({"error": "not_found"}, 404)
+
+    def do_POST(self):
+        if (not self.local_request(post=True)
+                or self.headers.get_all("X-Painel") != ["1"]
+                or self.headers.get_all("Content-Length", ["0"]) != ["0"]
+                or "Transfer-Encoding" in self.headers):
+            self.send_json({"error": "forbidden"}, 403)
+        elif self.path == "/api/github/login":
+            handle_login(self)
+        else:
+            self.send_json({"error": "not_found"}, 404)
+
+
+def already_running():
+    conn = http.client.HTTPConnection(HOST, PORT, timeout=2)
+    try:
+        conn.request("GET", "/")
+        res = conn.getresponse()
+        expected = (ROOT / "dashboard.html").read_bytes()
+        return res.status == 200 and res.read(len(expected) + 1) == expected
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    if "--abrir" in sys.argv and already_running():
+        webbrowser.open(ORIGIN + "/")
+        sys.exit(0)
+    try:
+        with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+            print(f"Painel em {ORIGIN}/  |  Ctrl+C encerra o servidor.", flush=True)
+            if "--abrir" in sys.argv:
+                webbrowser.open(ORIGIN + "/")
+            server.serve_forever()
+    except KeyboardInterrupt:
+        pass

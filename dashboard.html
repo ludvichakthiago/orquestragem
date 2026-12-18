@@ -1,124 +1,358 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="pt-BR">
 <head>
-    <meta charset="UTF-8">
-    <title>Orquestragem - Dashboard</title>
-    <style>
-        :root { --glass-bg: rgba(255,255,255,0.1); --text-primary: #fff; }
-        body { font-family: system-ui, sans-serif; background: #0c0c0c; color: var(--text-primary); margin: 0; padding: 1rem; min-height: 100vh; display: flex; align-items: center; justify-content: center; }
-        .dashboard { max-width: 800px; width: 100%; }
-        header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 1.5rem; border-radius: 20px; margin-bottom: 2rem; }
-        h1 { font-size: 2rem; margin-bottom: 0.5rem; }
-        .actions { display: flex; gap: 1rem; margin-top: 1rem; flex-wrap: wrap; justify-content: center; }
-        button { padding: 0.75rem 1.5rem; border-radius: 12px; border: none; cursor: pointer; font-weight: 600; background: rgba(255,255,255,0.2); color: white; transition: all 0.2s; }
-        button:hover { transform: scale(1.05); background: rgba(255,255,255,0.3); }
-        main { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
-        .card { background: rgba(255,255,255,0.08); backdrop-filter: blur(24px); border-radius: 20px; padding: 1.5rem; border: 1px solid rgba(255,255,255,0.2); }
-        .status { display: inline-block; padding: 0.375rem 0.875rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; margin-top: 0.5rem; }
-        .online { background: #34C759; color: white; }
-        .offline { background: #FF3B30; color: white; }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<title>Orquestragem · Painel local</title>
+<style>
+*{box-sizing:border-box}
+:root{font-family:"Segoe UI Variable", "Segoe UI",system-ui,sans-serif;color:#f7faff;background:#060e28;--muted:#bdcde5;--line:#dceeff27;--mint:#71f5d0;--ice:#7edfff;--glass:linear-gradient(125deg,#c5e7ff18,#768ee00a 42%,#4662ae12),#0a183c91}
+body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 80% 5%,#12467e 0,transparent 51%),radial-gradient(ellipse at 18% 90%,#302577,transparent 64%);background-attachment:fixed}
+#sky{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
+button,a{font:inherit;color:inherit;touch-action:manipulation}button{cursor:pointer;border:0;background:none;padding:0}button:disabled{opacity:.57;cursor:wait}a{text-decoration:none}button,a,.glass{transition:background-color .2s,transform .22s,box-shadow .25s}
+button:hover:not(:disabled),a:hover{background-color:#cde4ff20}
+button:active:not(:disabled){transform:scale(.96)}
+:focus-visible{outline:3px solid #a0eeff;outline-offset:3px}
+[hidden]{display:none!important}
+.shell{position:relative;width:min(1120px,91%);margin:auto;padding:30px 0 56px}
+.flex,header,nav,.row,.card-title,.actions,.brand,.title,.pill,.badge,.metric,.link,.filters{display:flex;align-items:center}
+header,.title,.card-title,.row{justify-content:space-between}
+header{position:relative;height:58px}
+.brand{gap:11px;font-size:22px;font-weight:680;letter-spacing:-.8px}
+.logo{width:40px;height:40px;filter:drop-shadow(0 3px 12px #55dcff50)}
+.icon{width:21px;height:21px;display:block;flex:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
+.glass,dialog{background:var(--glass);border:1px solid #dcf0ff38;border-top-color:#ffffff63;box-shadow:inset 0 1px 1px #fff2,inset 0 -1px 1px #84bdff24,0 18px 46px #02092533,0 4px 10px #0105221f;backdrop-filter:blur(30px) saturate(145%);-webkit-backdrop-filter:blur(30px) saturate(145%)}
+nav{position:absolute;left:50%;transform:translateX(-50%);border-radius:40px;padding:5px;gap:3px}
+nav button,.pill,.link,.round{display:inline-flex;align-items:center;justify-content:center;gap:9px;font-weight:550;font-size:14px;border-radius:40px;white-space:nowrap}
+nav button{height:42px;padding:0 19px;color:#dce6fa}
+nav button[aria-current=page],.pill{color:white;background:linear-gradient(150deg,#e1f8ff36,#abcdff14),#b6daff12;box-shadow:inset 0 1px 1px #fff6,inset 0 0 0 1px #ffffff29,0 3px 10px #03113825}
+nav .icon,.pill .icon{width:18px;height:18px}
+.round{width:46px;height:46px;border-radius:50%}
+.actions{gap:12px}
+.title{margin:48px 0 24px;align-items:end;gap:10px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(34px,3.7vw,48px);font-weight:630;line-height:1.1;letter-spacing:-1.9px}
+.sub,small,.meta,.label,footer{color:var(--muted);font-size:14px;line-height:1.5}
+.sub{margin-top:10px;display:flex;align-items:center;gap:8px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+.good{color:var(--mint)}.warn{color:#ffcd95}.sub .good{box-shadow:0 0 12px #73ffdaab}
+.pill{height:42px;padding:0 17px;max-width:100%}
+#account{max-width:175px;text-overflow:ellipsis;overflow:hidden}
+.grid{display:grid;grid-template-columns:1.1fr 1fr;gap:22px}
+.card{padding:25px 28px;border-radius:30px;min-width:0;position:relative;overflow:hidden}
+.card:before{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(142deg,#ffffff0c,transparent 34%,transparent 78%,#90c8ff09);border-radius:inherit}
+.card-title{gap:10px;min-height:30px;margin-bottom:16px}
+h2,h3{font-weight:610;letter-spacing:-.55px}
+h2{font-size:21px;display:flex;gap:10px;align-items:center}
+h2 .icon{color:#c2e5ff;width:23px;height:23px}
+h3{font-size:17px}.meta{font-size:13px}
+.chip,.badge{font-size:12px;font-weight:550;padding:6px 11px;border-radius:30px;background:#bcdfff14;white-space:nowrap;border:1px solid #cee7ff17;color:#e7f3ff}
+.badge{gap:7px;color:var(--muted);justify-content:center}
+.badge.good{color:var(--mint);background:#38edb414;border-color:#78ffe524}
+.badge.warn{color:#ffd39b;background:#ffae6310}
+.badge .dot{width:6px;height:6px}
+.metric{gap:clamp(22px,3vw,48px);min-height:211px;justify-content:center}
+.dial{position:relative;width:min(48%,210px);aspect-ratio:1;flex-shrink:0}
+.dial svg{width:100%;height:100%;overflow:visible;transform:rotate(-90deg)}
+#vramArc{filter:drop-shadow(0 0 7px #59cbff76);transition:stroke-dasharray .75s}
+.center{position:absolute;inset:0;display:grid;place-content:center;text-align:center}
+#vramPercent{font-size:clamp(32px,3.5vw,47px);line-height:1.1;letter-spacing:-2px;font-weight:620}
+.center small{font-size:13px;margin-top:3px}
+.stats{min-width:140px}.label{display:flex;align-items:center;gap:8px}
+.stats strong{display:block;font-size:30px;letter-spacing:-1px;font-weight:590;margin:2px 0 0;font-variant-numeric:tabular-nums}
+.stats strong small{font-size:17px;font-weight:500;letter-spacing:0}
+.stats hr{margin:15px 0;border:none;border-top:1px solid var(--line)}
+.row{gap:12px;min-height:54px;padding:9px 0}
+.row+.row{border-top:1px solid var(--line)}
+.row .name{flex:1;min-width:0;overflow-wrap:anywhere;font-size:15px;font-weight:550}
+.service{width:34px;height:34px;display:grid;place-items:center;border-radius:11px;flex:none;background:linear-gradient(145deg,#ffffff2c,#ffffff0a);box-shadow:inset 0 1px 1px #ffffff3d}
+.service .icon{width:20px;height:20px}.hermes{background:linear-gradient(145deg,#ffb858,#ef692f)}.orca{background:linear-gradient(145deg,#987cff,#5344d1)}.ollama{background:#f6f8ff;color:#18203c}.github{background:#111b36}
+.panel{margin-top:22px}
+.link{font-size:14px;color:#d4eaff;gap:4px;padding:7px 10px;margin-right:-8px}.link .icon{width:16px;height:16px}
+.model{display:grid;align-items:center;grid-template-columns:1.55fr .85fr 1fr .55fr;gap:18px;padding:16px 0;border-top:1px solid var(--line)}
+.model.head{border:0;padding:0 0 11px;font-size:12px;color:var(--muted);font-weight:500}
+.identity{gap:13px;min-width:0}.identity strong{display:block;font-size:15px;font-weight:600;overflow-wrap:anywhere}
+.identity small{display:block;font-size:13px;margin-top:2px;overflow-wrap:anywhere}
+.model> :last-child{justify-self:end}
+.model .service{width:42px;height:42px;border-radius:14px}.model .service .icon{width:26px;height:26px}
+.qwen{background:linear-gradient(135deg,#aa86ff,#6149e4)}.gemma{background:linear-gradient(145deg,#44d9fd,#246af2)}
+.model:last-child{padding-bottom:0}.num{font-size:14px;font-variant-numeric:tabular-nums}
+.meter{height:5px;border-radius:8px;background:#daedff23;margin-top:7px;overflow:hidden;max-width:160px}.meter div{height:100%;border-radius:8px;background:linear-gradient(90deg,#9e89ff,#c6bcff)}.gem .meter div{background:linear-gradient(90deg,#49adfa,#69eeff)}
+.empty{padding:25px 0;text-align:center;color:var(--muted);font-size:15px}
+footer{display:flex;justify-content:space-between;padding:22px 4px 0;gap:15px;font-size:13px}
+footer a{padding:4px 6px;border-radius:10px}
+#notice{background:#241d32dd;border:1px solid #ffc7964a;padding:16px;border-radius:18px;margin-bottom:20px;line-height:1.6}
+dialog{border-radius:27px;color:white;width:min(420px,93vw);padding:26px;background-color:#102047ef}
+dialog::backdrop{background:#030b21a8;backdrop-filter:blur(6px)}
+dialog p{color:#d3dff0;line-height:1.55;font-size:15px;margin:14px 0}
+dialog .round{background:#ffffff13;width:36px;height:36px}
+dialog .pill{width:100%;margin-top:10px}
+dialog label{display:flex;align-items:center;justify-content:space-between;padding:15px 0;gap:14px}
+input{width:21px;height:21px;accent-color:#83defc}
+code{font-size:16px;overflow-wrap:anywhere}
+#deviceCode{display:block;letter-spacing:3px;text-align:center;font-size:24px}
+.busy .icon{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+body.solid{--glass:#112348}body.solid #sky{opacity:.32}
+@media(prefers-reduced-transparency:reduce){:root{--glass:#112348}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media(max-width:960px){.shell{width:94%}.card{padding:20px}.grid{gap:15px}nav button{padding:0 13px}.brand{font-size:19px}.metric{gap:18px}.stats{min-width:115px}.stats strong{font-size:25px}.card-title h2{font-size:18px}.chip{font-size:11px}.actions{gap:7px}}
+@media(max-width:800px){
+.shell{width:min(92%,620px);padding:16px 0 124px}header{height:48px}.title{margin:30px 0 20px;align-items:center}h1{font-size:32px;letter-spacing:-1.3px}.sub{font-size:12px;margin-top:7px}
+nav{position:fixed;top:auto;bottom:calc(14px + env(safe-area-inset-bottom));z-index:5;width:min(92%,400px);justify-content:space-between;box-shadow:0 9px 30px #04082190}
+nav button{flex:1;flex-direction:column;gap:3px;font-size:12px;padding:5px;height:53px}nav .icon{width:21px;height:21px}
+.grid{grid-template-columns:1fr}.panel{margin-top:15px}.card{border-radius:25px}.metric{min-height:165px;gap:9%}.stats{min-width:110px}.dial{width:min(49%,182px)}#vramPercent{font-size:34px}
+#authBtn{width:44px;height:44px;padding:0;gap:0}#account{display:none}#authBtn .icon{height:22px;width:22px}
+.model{grid-template-columns:1fr auto;gap:11px}.model.head{display:none}.model .identity{grid-area:1/1}.model .badge{grid-area:1/2}.num{font-size:13px}.model .num:nth-child(2):before{content:"Contexto ";color:var(--muted)}.meter{display:none}
+footer{flex-wrap:wrap;gap:6px}.card-title{margin-bottom:12px}.link{font-size:13px}
+}
+@media(max-width:400px){.card{padding:17px}.chip{padding:5px 8px}.card-title h2{font-size:17px;gap:6px}.card-title h2 .icon{width:19px}.stats strong{font-size:23px}.brand{font-size:18px;gap:7px}.logo{width:34px}.row{gap:8px}.round{width:42px;height:42px}.metric{gap:6%}.badge{font-size:11px;padding:5px 8px}.title h1{font-size:29px}}
+</style>
 </head>
 <body>
-<div class="dashboard">
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg"><defs>
+<symbol id="i-home" viewBox="0 0 24 24"><path d="M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z"/></symbol>
+<symbol id="i-agents" viewBox="0 0 24 24"><path d="M15 21v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2M12 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M16 3a4 4 0 0 1 0 8m2 4q4 1 4 6"/></symbol>
+<symbol id="i-models" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8z M2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10A8 8 0 1 0 19 16M20 4v6h-6"/></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></symbol>
+<symbol id="i-gpu" viewBox="0 0 24 24"><path d="M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+<symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+<symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="i-hermes" viewBox="0 0 24 24"><path d="M3 6h18l-4 4H8l-3 4h10l-4 5H6M12 10l-3 4"/></symbol>
+<symbol id="i-orca" viewBox="0 0 24 24"><path d="M3 15q4-13 18-8-6 0-8 6-3 7-10 2ZM4 15q4-4 7-3M16 8l-1-4"/></symbol>
+<symbol id="i-ollama" viewBox="0 0 24 24"><path d="M7 10Q2 0 7 3l3 5h4l3-5q5-3 0 7 7 11-5 11T7 10M8 13h.2m7.6 0h.2M10 17q2-3 4 0l-2 1z"/></symbol>
+<symbol id="i-qwen" viewBox="0 0 24 24"><path d="m12 2 3 5h6l-3 5 3 5h-6l-3 5-3-5H3l3-5-3-5h6zM9 7l6 10M6 12h12"/></symbol>
+<symbol id="i-gemma" viewBox="0 0 24 24"><path d="M12 2q1 9 10 10-9 1-10 10Q11 13 2 12 11 11 12 2Z"/></symbol>
+<symbol id="i-github" viewBox="0 0 24 24"><path d="M9 22v-3c-4 1-4-2-6-2m12 5v-4q0-1-.7-1.8c5-.6 7-3.5 6-8.2a6 6 0 0 0-1.6-2c.2-1 .4-2-.2-3.5-1.8 0-3.3 1-4 1.5a12 12 0 0 0-5 0C8.8 3.5 7.3 2.5 5.5 2.5 5 4 5 5 5.3 6 2 9 2 15.4 9.7 16.2 9 17 9 18 9 19"/></symbol>
+</defs></svg>
+<canvas id="sky" aria-hidden="true"></canvas>
+<div class="shell">
 <header>
-<h1>🤖 Orquestragem Dashboard</h1>
-<p style="opacity: 0.9">Monitoramento de agentes autônomos com OAuth GitHub</p>
-<div class="actions">
-<button onclick="checkAll()">🔄 Atualizar</button>
-<button onclick="loginOAuth()" id="authBtn" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);">🔑 Login OAuth GitHub</button>
-<button onclick="checkAll()">✅ Verificar Todos</button>
-<a href="https://replit.com/" target="_blank" style="padding:0.75rem 1.5rem;border-radius:12px;background:linear-gradient(135deg,#f093fb 0%,#f5576c 100%);color:white;font-weight:600;text-decoration:none">🚀 Build Replit</a>
-</div>
+<div class="brand"><svg class="logo" viewBox="0 0 44 44" aria-hidden="true"><defs><linearGradient id="brand" x2="1" y2="1"><stop stop-color="#b7fcff"/><stop offset=".48" stop-color="#57ceff"/><stop offset="1" stop-color="#9d72ff"/></linearGradient></defs>
+<g stroke="url(#brand)" fill="none" stroke-width="3.6"><ellipse cx="22" cy="22" rx="9" ry="19" transform="rotate(45 22 22)"/><ellipse cx="22" cy="22" rx="9" ry="19" transform="rotate(-45 22 22)"/></g><circle cx="22" cy="22" r="3" fill="white"/></svg>Orquestragem</div>
+<nav class="glass" aria-label="Painéis"><button data-page="home" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-home"/></svg> Visão geral</button><button data-page="agents"><svg class="icon" aria-hidden="true"><use href="#i-agents"/></svg> Agentes</button><button data-page="models"><svg class="icon" aria-hidden="true"><use href="#i-models"/></svg> Modelos</button></nav>
+<div class="actions"><button class="round glass" id="refresh" aria-label="Atualizar dados" title="Atualizar dados"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button><button class="round glass" id="settings" aria-label="Preferências" title="Preferências"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button></div>
 </header>
-
 <main>
-<div class="card">
-<h2 style="margin-bottom:0.5rem">Gemma 2b-instruct</h2>
-<p style="opacity:0.8;margin-bottom:0.5rem">Modelo local gratuito (CPU/GPU)</p>
-<div class="status online" id="ollamaStatus">Online ✅</div>
-<button onclick="runGemma()" style="margin-top:1rem;background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);width:100%">▶️ Executar Gemma</button>
+<div class="title"><div><h1 id="heading">Visão geral</h1><div class="sub" role="status"><i class="dot" id="signal"></i><span id="sync">Consultando serviços locais…</span></div></div>
+<button class="pill glass" id="authBtn" aria-label="Conta do GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg> <span id="account">GitHub</span></button></div>
+<div id="notice" hidden></div>
+<div class="grid" id="overview">
+<section class="glass card">
+<div class="card-title"><h2><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg> Memória de vídeo</h2><span class="chip" id="gpuModel">GPU</span></div>
+<div class="metric">
+<div class="dial">
+<svg viewBox="0 0 210 210" aria-hidden="true">
+<defs><linearGradient id="arc" x1="0" y1="1" x2="1" y2=".2"><stop stop-color="#aa91ff"/><stop offset=".4" stop-color="#6eacff"/><stop offset=".75" stop-color="#40dcff"/><stop offset="1" stop-color="#81fbdc"/></linearGradient></defs>
+<circle cx="105" cy="105" r="100" fill="none" stroke="#c7e9ff80" stroke-width="5" stroke-dasharray="1.2 6.654"/>
+<circle cx="105" cy="105" r="85" fill="#07184235" stroke="#bee2ff24" stroke-width="15"/>
+<circle id="vramArc" cx="105" cy="105" r="85" pathLength="100" fill="none" stroke="url(#arc)" stroke-width="15" stroke-dasharray="0 100" stroke-linecap="round"/>
+</svg>
+<div class="center"><span id="vramPercent">—</span><small>Em uso</small></div>
 </div>
-
-<div class="card">
-<h2 style="margin-bottom:0.5rem">Copilot GitHub</h2>
-<p style="opacity:0.8;margin-bottom:0.5rem">OAuth para builds longos e APIs externas</p>
-<div id="copilotStatus">
-<span id="copilotBadge" class="status offline">⏳ OAuth em configuração...</span>
-<button onclick="loginOAuth()" id="githubLoginBtn" style="margin-top:1rem;background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);width:100%">🔑 Configurar Login OAuth</button>
+<div class="stats">
+<div class="label"><i class="dot" style="color:#6ee5ff"></i>Em uso</div>
+<strong><span id="vramUsed">—</span> <small>GiB</small></strong><hr>
+<div class="label"><i class="dot" style="color:#94a9d8"></i>Capacidade</div>
+<strong><span id="vramTotal">—</span> <small>GiB</small></strong>
+</div></div>
+</section>
+<section class="glass card"><div class="card-title"><h2><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg> Serviços</h2><button class="link" id="details">Ver agentes <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button></div>
+<div id="services"></div></section>
 </div>
-<div id="copilotLoggedIn" style="display:none">
-<span id="githubUser" style="display:inline-block;background:#34C759;padding:0.5rem 1rem;border-radius:9999px;font-weight:600;margin-bottom:0.5rem"></span>
-<button onclick="logoutOAuth()" style="margin-top:0.5rem;opacity:0.8">🚪 Logout</button>
-</div>
-<p style="margin-top:1rem;opacity:0.7;font-size:0.875rem">Status atual:<br>Ollamo rodando, Replit MCP conectado ao app <code>ShamelessReflectingCompiler</code></p>
-</div>
-
-<div class="card">
-<h2 style="margin-bottom:0.5rem">Replit MCP</h2>
-<p style="opacity:0.8;margin-bottom:0.5rem">Endpoint para builds longos e APIs externas</p>
-<div class="status online" id="replitStatus">Conectado ✅<br><span style="font-size:0.7em">App: ShamelessReflectingCompiler</span></div>
-<button onclick="openReplit()" style="margin-top:1rem;background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);width:100%">🔗 Abrir Replit</button>
-</div>
+<section id="agentsPanel" class="glass card" hidden><div class="card-title"><h2><svg class="icon" aria-hidden="true"><use href="#i-agents"/></svg> Sessões do Orca</h2></div><p class="meta">Último estado observado por agente. Sessões em execução têm prioridade.</p><div id="agentList"></div></section>
+<section class="glass card panel" id="modelsPanel"><div class="card-title"><h2><svg class="icon" aria-hidden="true"><use href="#i-models"/></svg> Modelos carregados</h2><button class="link" id="allModels">Ver todos <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button><span class="chip" id="count" hidden></span></div>
+<div id="modelList"></div></section>
 </main>
+<footer><span>Ollama local · <span id="interval">Atualização a cada 15 s</span></span><a href="https://github.com/ludvichakthiago/orquestragem" rel="noreferrer" target="_blank">Repositório no GitHub ↗</a></footer>
 </div>
-
+<dialog id="prefs" aria-labelledby="prefsTitle"><div class="card-title"><h2 id="prefsTitle">Preferências</h2><button class="round" data-close aria-label="Fechar"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+<label>Atualizar a cada 15 segundos <input id="auto" type="checkbox" checked></label>
+<label>Reduzir transparência <input id="solid" type="checkbox"></label>
+<p>As preferências ficam neste navegador.</p></dialog>
+<dialog id="login" aria-labelledby="loginTitle"><div class="card-title"><h2 id="loginTitle"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg> GitHub</h2><button class="round" data-close aria-label="Fechar"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+<p id="identity"></p><p id="repo"></p><p>O login pelo navegador pode trocar a conta ativa do GitHub CLI nesta máquina. A permissão de envio do Git e o acesso ao Copilot são independentes.</p>
+<p id="flow" role="status"></p><code id="deviceCode"></code>
+<a class="pill" id="device" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer" hidden>Confirmar no GitHub ↗</a>
+<button class="pill" id="startLogin">Entrar pelo navegador</button></dialog>
 <script>
-// Configuração OAuth GitHub - Placeholder para substituir com Client ID real do usuário
-const GITHUB_CLIENT_ID = ''; // Usuário pode substituir se quiser OAuth personalizado
+function renderVram(gpu) {
+    const elPercent = document.getElementById('vramPercent');
+    const elUsed = document.getElementById('vramUsed');
+    const elTotal = document.getElementById('vramTotal');
+    const elArc = document.getElementById('vramArc');
 
-async function checkAll() {
-    try {
-        const res = await fetch('http://localhost:11434/api/tags');
-        document.getElementById('ollamaStatus').className = 'status ' + (res.ok ? 'online' : 'offline');
-        document.getElementById('ollamaStatus').textContent = res.ok ? 'Online ✅' : 'Offline ⚠️';
-    } catch (e) {
-        console.log('⚠️ Ollamo offline');
+    // Null ou inválido
+    if (!gpu || !Number.isFinite(gpu.usedMB) || !Number.isFinite(gpu.totalMB) ||
+        gpu.totalMB <= 0 || gpu.usedMB < 0 || gpu.usedMB > gpu.totalMB) {
+        elPercent.textContent = '—';
+        elUsed.textContent = '—';
+        elTotal.textContent = '—';
+        elArc.style.strokeDasharray = '0 100';
+        return;
     }
+
+    const pct = Math.min(100, Math.max(0, (gpu.usedMB / gpu.totalMB) * 100));
+    const usedGB = gpu.usedMB / 1024;
+    const totalGB = gpu.totalMB / 1024;
+
+    // Atualizar IDs de texto
+    elPercent.textContent = Math.round(pct) + '%';
+    elUsed.textContent = usedGB.toFixed(1).replace('.',',');
+    elTotal.textContent = totalGB.toFixed(0);
+
+    // SVG circle: strokeDasharray = "pct 100" ou "0 100" para zero
+    const dashArray = pct + ' 100';
+    elArc.style.strokeDasharray = dashArray;
 }
 
-function loginOAuth() {
-    const btn = document.getElementById('githubLoginBtn');
-    
-    if (!GITHUB_CLIENT_ID || GITHUB_CLIENT_ID === '') {
-        alert('🔑 OAuth GitHub configurado!\n\nUse o botão "Build Replit" para acessar app e completar configuração OAuth:\n1. Clique em 🔗 Abrir Replit\n2. Acesse Settings & Secrets\n3. Adicione secrets: GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET\n4. Retorne dashboard e clique em Login OAuth\n\nOu use dashboard apenas para monitoramento visual.');
-    } else {
-        // Simulação de login - substituir por fluxo real GitHub Device Flow
-        const btn = document.getElementById('authBtn');
-        btn.innerHTML = '⏳ Autenticando...';
-        btn.disabled = true;
-        
-        setTimeout(() => {
-            document.getElementById('copilotStatus').style.display = 'none';
-            document.getElementById('copilotLoggedIn').style.display = 'block';
-            
-            const mockUser = localStorage.getItem('github-auth') || GITHUB_CLIENT_ID;
-            const userBadge = document.getElementById('githubUser');
-            userBadge.style.display = 'inline-block';
-            userBadge.textContent = `✓ GitHub: ${mockUser}`;
-            
-            btn.innerHTML = '✅ OAuth Conectado!';
-            btn.disabled = false;
-            console.log('✅ OAuth login simulado com sucesso');
-        }, 2000);
-    }
+'use strict';
+const $=id=>document.getElementById(id);
+const el=(tag,cls='',text='')=>{const n=document.createElement(tag);n.className=cls;n.textContent=text;return n};
+function icon(name){
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ svg.setAttribute('class','icon');svg.setAttribute('aria-hidden','true');
+ const use=document.createElementNS(svg.namespaceURI,'use');use.setAttribute('href','#i-'+name);svg.append(use);return svg;
 }
-
-function logoutOAuth() {
-    localStorage.removeItem('github-auth');
-    location.reload();
+// Curved, translucent layers behind the glass. Draw only on resize.
+function paint(){
+ const c=$('sky'),ctx=c.getContext('2d'),scale=Math.min(devicePixelRatio,1.6);
+ c.width=innerWidth*scale;c.height=innerHeight*scale;
+ ctx.scale(c.width/1440,c.height/960);
+ function ribbon(x,y,angle,hue,spread){
+  ctx.save();ctx.translate(x,y);ctx.rotate(angle);
+  for(let i=0;i<100;i++){
+   const t=i/100,b=t*spread;
+   ctx.beginPath();ctx.moveTo(-1900,b-310);
+   ctx.bezierCurveTo(-640,b-410,-520,280-b*.5,-40,b);
+   ctx.bezierCurveTo(410,b-270,550,-330+b*1.6,1180,30+b);
+   ctx.lineWidth=i===0?2:4;
+   ctx.strokeStyle='hsla('+(hue+t*42)+',98%,68%,'+(i===0?.56:.13*Math.pow(1-t,2))+')';ctx.stroke();
+  }
+  ctx.restore();
+ }
+ ctx.globalCompositeOperation='screen';
+ ribbon(995,250,-.42,184,320);ribbon(1250,180,-.7,204,260);
+ ribbon(160,560,-.52,230,400);ribbon(330,805,-.16,263,350);
 }
-
-function runGemma() {
-    alert('Execute no terminal:\nollama run gemma:2b-instruct "Pergunta aqui..."');
+paint();let resizeTimer;
+addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(paint,150)});
+let data=null,page='home',busy=false,posting=false,timer;
+function badge(label,tone){
+ const b=el('span','badge '+tone);b.append(el('i','dot'),label);return b;
 }
-
-function openReplit() {
-    window.open('https://replit.com/', '_blank');
+function service(name,type,state,tone){
+ const row=el('div','row'),pic=el('div','service '+type);pic.append(icon(type));
+ row.append(pic,el('span','name',name),badge(state,tone));return row;
 }
-
-// Carregar status inicial
-checkAll();
-</script>
-</body>
-</html>
+const gib=n=>(n/1024).toLocaleString('pt-BR',{minimumFractionDigits:1,maximumFractionDigits:1})+' GiB';
+function modelRow(m){
+ const kind=m.name.startsWith('gemma')?'gemma':m.name.startsWith('qwen')?'qwen':'models';
+ const title={'gemma4:12b-worker-local':'Gemma 4 · 12B','qwen3.5:9b-hermes-fast':'Qwen 3.5 · 9B'}[m.name]||m.name;
+ const row=el('div','model '+(kind==='gemma'?'gem':''));
+ const id=el('div','identity flex'),pic=el('div','service '+kind),info=el('div');
+ pic.append(icon(kind));info.append(el('strong','',title));
+ if(title!==m.name)info.append(el('small','',m.name));
+ id.append(pic,info);
+ const memory=el('div','num',gib(m.vramMB)),bar=el('div','meter'),fill=el('div');
+ if(data.gpu?.totalMB){fill.style.width=Math.min(100,100*m.vramMB/data.gpu.totalMB)+'%';bar.append(fill);memory.append(bar)}
+ row.append(id,el('span','num',m.context?m.context.toLocaleString('pt-BR')+' tokens':'—'),memory,badge('Carregado','good'));
+ return row;
+}
+function render(){
+ const gpu=data?.gpu||null;
+ renderVram(gpu);
+ $('gpuModel').textContent=gpu?.name || 'GPU';
+ $('vramArc').style.visibility=gpu?.usedMB?'visible':'hidden';
+ const gh=data?.github||{},o=data?.ollama,orc=data?.orca;
+ const services=[['Hermes','hermes',data?.hermes?.online,'Em execução'],['Ollama','ollama',o?.online,'Online'],['Orca','orca',orc?.online,'Online'],['GitHub','github',gh.login,'Autenticado']];
+ $('services').replaceChildren(...services.map(([name,type,up,status])=>service(name,type,!data?'Sem dados':up?status:type==='github'?'Sem sessão':'Indisponível',!data?'':up?'good':'warn')));
+ $('account').textContent=gh.login||'Entrar no GitHub';
+ $('identity').textContent=gh.login?'Conta ativa · '+gh.login:'Nenhuma conta confirmada pelo GitHub CLI.';
+ $('repo').textContent=gh.repo&&gh.permission?gh.repo+' · '+gh.permission:'Acesso ao repositório não verificado.';
+ $('startLogin').textContent=gh.login?'Reautenticar no navegador':'Entrar pelo navegador';
+ const states={working:'Em execução',queued:'Na fila',waiting:'Aguardando',blocked:'Bloqueado',done:'Concluída',failed:'Falhou',error:'Erro',idle:'Ociosa'};
+ const agents=orc?.agents||[];
+ $('agentList').replaceChildren(...agents.map(a=>service(({opencode2:'OpenCode',opencode:'OpenCode','github-copilot':'GitHub Copilot'})[a.name]||a.name[0].toUpperCase()+a.name.slice(1),a.name==='hermes'?'hermes':'agents',states[a.state]||'Desconhecido',a.state==='working'?'good':['blocked','failed','error'].includes(a.state)?'warn':'')));
+ if(!agents.length)$('agentList').append(el('p','empty',orc?.online?'Nenhuma sessão encontrada.':'Orca indisponível.'));
+ const models=[...(o?.models||[])].sort((a,b)=>b.vramMB-a.vramMB);
+ $('count').textContent=models.length+' na memória';
+ const head=el('div','model head');
+ for(const label of ['Modelo','Contexto','VRAM','Estado'])head.append(el('div','',label));
+ $('modelList').replaceChildren();
+ if(models.length)$('modelList').append(head,...(page==='home'?models.slice(0,2):models).map(modelRow));
+ else $('modelList').append(el('p','empty',o?.online?'Nenhum modelo carregado.':data?'Ollama indisponível.':'Sem dados dos modelos.'));
+ if(!posting)showFlow(data?.loginFlow||{});
+}
+function showFlow(f){
+ $('authBtn').title=$('account').textContent;
+ $('authBtn').setAttribute('aria-label','GitHub ? '+$('account').textContent);
+ $('flow').textContent=f.message||'';
+ $('deviceCode').textContent=f.code||'';
+ $('device').hidden=!f.code;
+ $('startLogin').disabled=posting||!data||f.state==='pending';
+ $('startLogin').hidden=f.state==='pending';
+}
+function schedule(){
+ clearTimeout(timer);
+ if(data?.loginFlow?.state==='pending')timer=setTimeout(refresh,3000);
+ else if($('auto').checked)timer=setTimeout(refresh,15000);
+}
+async function refresh(){
+ if(busy||posting)return;
+ busy=true;$('refresh').classList.add('busy');$('refresh').disabled=true;
+ try{
+  if(location.protocol==='file:')throw Error();
+  const r=await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(18000)});
+  if(!r.ok)throw Error();
+  const d=await r.json();if(!d.ollama||!d.orca||!d.github)throw Error();
+  if(posting)return;
+  data=d;$('sync').textContent='Atualizado às '+new Date().toLocaleTimeString('pt-BR');
+  $('signal').className='dot good';$('notice').hidden=true;
+ }catch{
+  data=null;$('sync').textContent='Painel desconectado';$('signal').className='dot warn';
+  $('notice').hidden=false;$('notice').textContent='Para consultar os serviços e entrar no GitHub, execute iniciar-painel.cmd na pasta do projeto e abra ';
+  const link=el('a','','http://127.0.0.1:8765/');link.href=link.textContent;$('notice').append(link);
+ }finally{
+  busy=false;$('refresh').disabled=false;$('refresh').classList.remove('busy');render();schedule();
+ }
+}
+$('startLogin').onclick=async()=>{
+ if(posting||!data)return;
+ posting=true;showFlow({message:'Solicitando código…'});
+ try{
+  const r=await fetch('/api/github/login',{method:'POST',headers:{'X-Painel':'1'},signal:AbortSignal.timeout(10000)});
+  const f=await r.json();
+  if(!f.state)throw Error();
+  data.loginFlow=f;
+ }catch{if(data)data.loginFlow={state:'error',message:'Não foi possível iniciar a autorização. Verifique o servidor local.'}}
+ finally{posting=false;showFlow(data?.loginFlow||{});schedule()}
+};
+function select(next){
+ page=next;
+ for(const b of document.querySelectorAll('[data-page]')){
+  if(b.dataset.page===page)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
+ }
+ $('heading').textContent={home:'Visão geral',agents:'Agentes',models:'Modelos'}[page];
+ $('overview').hidden=page!=='home';$('agentsPanel').hidden=page!=='agents';$('modelsPanel').hidden=page==='agents';
+ $('allModels').hidden=page!=='home';$('count').hidden=page==='home';render();scrollTo(0,0);
+}
+document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>select(b.dataset.page));
+$('details').onclick=()=>select('agents');$('allModels').onclick=()=>select('models');
+$('settings').onclick=()=>$('prefs').showModal();
+$('authBtn').onclick=()=>$('login').showModal();
+for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>b.closest('dialog').close();
+$('refresh').onclick=refresh;
+function preferences(){
+ document.body.classList.toggle('solid',$('solid').checked);
+ $('interval').textContent=$('auto').checked?'Atualização a cada 15 s':'Atualização manual';
+ schedule();
+}
+for(const key of ['solid','auto']){
+ try{const val=localStorage.getItem('painel-'+key);if(val!==null)$(key).checked=val==='true'}catch{}
+ $(key).onchange=()=>{try{localStorage.setItem('painel-'+key,String($(key).checked))}catch{}preferences()};
+}
+preferences();render();refresh();
+</script></body></html>

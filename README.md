@@ -2,6 +2,46 @@
 
 O Hermes coordena tarefas de desenvolvimento pelo Orca no Windows. Ele pesquisa o repositório, consulta um segundo modelo pelo Ollama e confere as alterações e os testes antes de relatar o resultado.
 
+## Abrir o painel local
+
+Use Windows, Python 3.12 disponível como `python` e um navegador atualizado. O servidor usa apenas a biblioteca padrão do Python. Na raiz do clone, abra [iniciar-painel.cmd](iniciar-painel.cmd) ou execute no PowerShell
+
+```powershell
+.\iniciar-painel.cmd
+```
+
+O navegador abre [o painel local](http://127.0.0.1:8765/). Mantenha o terminal aberto enquanto usa o painel e pressione **Ctrl+C** nele para encerrar o servidor. Abrir [dashboard.html](dashboard.html) diretamente não inicia as consultas nem o login. O mesmo arquivo atende desktop e celular, mas o servidor só aceita conexões na própria máquina.
+
+| Informação | Requisito e limite |
+| --- | --- |
+| Memória de vídeo | `nvidia-smi` disponível no terminal. O painel lê a primeira GPU. |
+| Modelos carregados | Ollama em `127.0.0.1:11434`. A lista mostra modelos em memória, não todos os instalados. |
+| Agentes | Orca CLI e sessões locais. O painel agrupa as sessões por agente e prioriza as que estão em execução. |
+| Hermes | O indicador verifica se o processo `hermes.exe` está em execução. |
+| Conta e repositório | GitHub CLI (`gh`) e conexão com o GitHub. O painel consulta o acesso da conta a este repositório. |
+
+O painel atualiza os dados a cada 15 segundos por padrão. Use **Preferências** para alternar entre atualização automática e manual ou reduzir a transparência.
+
+## Entrar no GitHub
+
+1. Selecione o botão do GitHub ao lado do título e confira a conta ativa. Se estiver correta, não é preciso autenticar de novo.
+2. Para iniciar uma autorização, selecione **Entrar pelo navegador** ou **Reautenticar no navegador**. Essa ação pode trocar a conta ativa do GitHub CLI na máquina.
+3. Quando aparecer o código temporário, escolha **Confirmar no GitHub**. Insira o código somente em [github.com/login/device](https://github.com/login/device), revise as permissões e confirme.
+4. Volte ao painel e confira a identidade exibida. Se a autorização expirar, inicie outra pelo painel.
+
+Não cole tokens no painel ou em conversas. Uma sessão autenticada não garante que a credencial usada por `git push` tenha permissão de escrita. Copilot e Replit têm autorizações independentes. O painel local funciona sem Replit.
+
+## Testes locais
+
+Na raiz do clone, rode a suíte do servidor com Python e o teste do medidor de VRAM com Node.js.
+
+```powershell
+python -I -B -m unittest discover -s tests -v
+node tests/vram.cjs
+```
+
+Os testes simulam o login e não trocam a conta. A confirmação no GitHub exige interação no navegador.
+
 ## Componentes
 
 | Arquivo | Função |
@@ -36,8 +76,6 @@ Copie a pasta `orca-gestor` para o diretório de skills do Hermes, por exemplo `
 
 O monitor de VRAM pressupõe uma tarefa agendada chamada `HermesLocalWSLKeepAlive` que mantém a distribuição WSL ativa. Revise os caminhos e a tarefa antes de executar o monitor. Para obter um relatório de uma delegação existente, execute `.\relatorio.ps1 -RunId run_EXEMPLO` com o ID real.
 
-## Painéis experimentais
+## Protótipos anteriores
 
-[Desktop](dashboard.html) · [Mobile](dashboard-mobile.html) · [Liquid](src/dashboard_liquid.html)
-
-Os painéis são protótipos. Há estados simulados e botões ilustrativos. O login OAuth não está implementado. Não insira tokens. A consulta local do navegador depende das permissões de origem do Ollama. Alguns recursos usam serviços externos.
+[Mobile](dashboard-mobile.html) e [Liquid](src/dashboard_liquid.html) foram mantidos como referências visuais. Têm estados simulados ou botões ilustrativos. Para consultar dados reais e entrar no GitHub, use `iniciar-painel.cmd`.

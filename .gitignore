@@ -9,3 +9,9 @@
 !src/dashboard_liquid.html
 !dashboard.html
 !dashboard-mobile.html
+!/painel_local.py
+!/github_login.py
+!/iniciar-painel.cmd
+!/tests/test_github_login.py
+!/tests/test_painel_local.py
+!/tests/vram.cjs

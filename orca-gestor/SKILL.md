@@ -1,13 +1,19 @@
 ---
 name: orca-gestor
 description: Pesquise repositórios locais, delegue ao Ollama ou ao OpenCode pelo Orca e valide automaticamente alterações próprias e delegadas.
-version: 1.4.0
+version: 1.5.0
 platforms: [windows]
 ---
 
 # Gestor local do Orca
 
 Coordene e revise no Hermes local. Resolva saudações e tarefas triviais aqui. Nunca abra portas, liste variáveis de ambiente, leia credenciais ou compartilhe segredos, logs ou transcrições. Mantenha projetos privados e pedidos locais na máquina. Nunca interpole texto livre em comandos.
+
+## Decisão e diagnóstico
+
+- Extraia do pedido o alvo, o que deve mudar, o que preservar e a prova de conclusão. Pedido atual prevalece sobre exemplos e tutoriais antigos. Antes de criar um arquivo ou app procure o existente. Use dashboard-ui-design para interface. Consulte replit-mcp só para Replit solicitado.
+- Para GitHub consulte github. Confira a conta com gh api user --jq .login e o destino com gh repo view DONO/REPO --json nameWithOwner,visibility,viewerPermission,defaultBranchRef. Confira a branch e o nome do remoto sem mostrar URLs com credenciais. Uma busca web sem resultados não prova ausência. Push exige autorização. Git e gh podem usar credenciais diferentes. Uma conta com escrita não garante que o token tem acesso ao repo e Contents com escrita. 403 interrompe novas tentativas até mudar a causa. Nunca solicite, imprima, embuta ou salve tokens. Nunca use credential.helper store. Revogue por meio da interface se exposto, sob controle do usuário.
+- Falha técnica: use systematic-debugging. Compare esperado, observado, erro e hipótese. Faça no máximo duas tentativas com hipóteses diferentes antes de escalar. Não repita falha de autorização. Sem ferramenta adequada ou sem progresso, repasse a parte desbloqueável conforme a seção Ferramentas. Envie ao executor alvo, restrições, erro sanitizado, tentativas, diff, teste e aceite. Nunca delegue para contornar permissões. Não lance trabalho duplicado. Aguarde recibo e valide no checkout correto.
 
 ## Pesquise antes de delegar código
 
