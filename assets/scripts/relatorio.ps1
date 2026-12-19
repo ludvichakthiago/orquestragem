@@ -1,4 +1,4 @@
-# Uso: .\relatorio.ps1 -RunId run_EXEMPLO
+# Uso: .\relatorio.ps1 -RunId run_e9e583725453
 # Somente metadados locais. Um contador nulo indica que o Orca nao o informou.
 param(
     [Parameter(Mandatory)]

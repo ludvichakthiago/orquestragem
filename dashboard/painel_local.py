@@ -14,9 +14,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import monotonic
 import webbrowser
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
 from github_login import get_login_status, handle_login
+import controle
 
 HOST, PORT = "127.0.0.1", 8765
 ADDRESS = f"{HOST}:{PORT}"
@@ -200,6 +202,37 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "not_found"}, 404)
 
     def do_POST(self):
+        if self.path in ("/api/control", "/api/vision"):
+            if (not self.local_request(post=True) or self.headers.get_all("X-Painel") != ["1"]
+                    or "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1):
+                return self.send_json({"error":"Origem ou cabeçalho inválido."},403)
+            image = self.path == "/api/vision"
+            try:
+                self.connection.settimeout(190)
+                n = int(self.headers["Content-Length"])
+                if not 0 < n <= (12582912 if image else 18000):
+                    return self.send_json({"error":"Tamanho não permitido."},413)
+                payload=self.rfile.read(n)
+                if len(payload)!=n:
+                    raise ValueError()
+                if image:
+                    if self.headers.get_content_type() not in ("image/jpeg","image/png","image/webp"):
+                        raise ValueError()
+                    return self.send_json(controle.vision(payload))
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError()
+                req=json.loads(payload)
+                if not isinstance(req,dict):
+                    raise ValueError()
+                if req.get("action") == "overview":
+                    return self.send_json(controle.overview())
+                return self.send_json(controle.control(req))
+            except ValueError as exc:
+                msg=str(exc) if type(exc) is ValueError and str(exc).startswith(("Projeto ", "Arquivo ", "Conteúdo ", "Mensagem ", "Aguarde ", "Imagem ", "Perfil ", "Altere ", "Configuração ", "Outra imagem", "Já há ", "Comando local", "Operação ", "Ollama ")) else "Dados inválidos."
+                return self.send_json({"error":msg},400)
+            except Exception:
+                return self.send_json({"error":"Serviço local indisponível. Confira o Orca, Git e Ollama."},503)
+
         if (not self.local_request(post=True)
                 or self.headers.get_all("X-Painel") != ["1"]
                 or self.headers.get_all("Content-Length", ["0"]) != ["0"]
@@ -230,6 +263,8 @@ if __name__ == "__main__":
         sys.exit(0)
     try:
         with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+            metricas = controle.metricas
+            metricas._cpu()
             print(f"Painel em {ORIGIN}/  |  Ctrl+C encerra o servidor.", flush=True)
             if "--abrir" in sys.argv:
                 webbrowser.open(ORIGIN + "/")

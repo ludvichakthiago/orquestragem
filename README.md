@@ -2,6 +2,8 @@
 
 O Hermes coordena tarefas de desenvolvimento pelo Orca no Windows. Ele pesquisa o repositório, consulta um segundo modelo pelo Ollama e confere as alterações e os testes antes de relatar o resultado.
 
+Consulte o [guia do painel](docs/uso-painel.md) para conversar com o Hermes, revisar alterações, acompanhar uso e escolher modelos. As tarefas enviadas pelo chat podem modificar o projeto selecionado antes da revisão.
+
 ## Abrir o painel local
 
 Use Windows, Python 3.12 disponível como `python` e um navegador atualizado. O servidor usa apenas a biblioteca padrão do Python. Na raiz do clone, abra [iniciar-painel.cmd](iniciar-painel.cmd) ou execute no PowerShell
@@ -47,9 +49,9 @@ Os testes simulam o login e não trocam a conta. A confirmação no GitHub exige
 | Arquivo | Função |
 | --- | --- |
 | [Skill do gestor](orca-gestor/SKILL.md) | Orienta a pesquisa, a delegação e a revisão. As regras dependem do agente que as executa. |
-| [Ponte Python](orca-gestor/scripts/ollama_direto.py) | Envia uma pergunta e, opcionalmente, trechos de código ao Gemma local. Salva métricas em SQLite. |
-| [Gestão de VRAM](hermes-vram.ps1) | Acompanha a janela do Orca, solicita a pré-carga dos dois modelos e libera os modelos gerenciados quando ela fecha. |
-| [Relatório](relatorio.ps1) | Consulta os trabalhadores de uma execução do Orca pelo identificador da execução. |
+| [Ponte Python](scripts/ollama_direto.py) | Envia uma pergunta e, opcionalmente, trechos de código ao Gemma local. Salva métricas em SQLite. |
+| [Gestão de VRAM](assets/scripts/hermes-vram.ps1) | Acompanha a janela do Orca, mantém por padrão o gestor aquecido e libera os modelos gerenciados quando ela fecha. |
+| [Relatório](assets/scripts/relatorio.ps1) | Consulta os trabalhadores de uma execução do Orca pelo identificador da execução. |
 
 ## Como experimentar a ponte
 
@@ -65,16 +67,25 @@ Na raiz do clone, prepare o diretório de métricas e teste uma pergunta.
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:LOCALAPPDATA/hermes/state" | Out-Null
-python -I ./orca-gestor/scripts/ollama_direto.py --question "Quanto é 7 vezes 8?"
+python -I ./scripts/ollama_direto.py --question "Quanto é 7 vezes 8?"
 ```
 
 Confira os campos `ok`, `response` e `receipt.id`. Para consultar métricas, use `--receipt ID`. A ponte aceita trechos de fontes sob `C:/Projects` ou na instalação local do Hermes. Revise os trechos antes de enviá-los. Os filtros automáticos podem deixar passar dados privados.
 
 ## Integração com o Orca
 
-Copie a pasta `orca-gestor` para o diretório de skills do Hermes, por exemplo `%LOCALAPPDATA%\hermes\skills\devops\`. Preserve personalizações existentes. Com o Hermes integrado ao Orca, peça que localize a implementação de uma função, consulte o Gemma e valide a resposta com um teste local.
+Para instalar a skill, copie `orca-gestor/SKILL.md` para `%LOCALAPPDATA%/hermes/skills/devops/orca-gestor/`. Na subpasta `scripts` desse destino, coloque os arquivos `gestor.py`, `ollama_direto.py`, `revisao_visual.py` e `revisao_visual.cjs` da pasta [scripts](scripts). Preserve personalizações existentes.
 
-O monitor de VRAM pressupõe uma tarefa agendada chamada `HermesLocalWSLKeepAlive` que mantém a distribuição WSL ativa. Revise os caminhos e a tarefa antes de executar o monitor. Para obter um relatório de uma delegação existente, execute `.\relatorio.ps1 -RunId run_EXEMPLO` com o ID real.
+Para análise de imagens, instale Pillow no Python usado pela ponte. A revisão de páginas também usa Edge e Node.js com Playwright Core.
+
+```powershell
+python -m pip install Pillow
+npm install --prefix "$env:LOCALAPPDATA/hermes/tools/ui-check" playwright-core
+```
+
+Com o Hermes integrado ao Orca, peça que localize a implementação de uma função, consulte o Gemma e valide a resposta com um teste local.
+
+O monitor de VRAM pressupõe uma tarefa agendada chamada `HermesLocalWSLKeepAlive` que mantém a distribuição WSL ativa. Revise os caminhos e a tarefa antes de executar o monitor. Para obter um relatório de uma delegação existente, execute `.\assets\scripts\relatorio.ps1 -RunId run_EXEMPLO` com o ID real.
 
 ## Protótipos anteriores
 
