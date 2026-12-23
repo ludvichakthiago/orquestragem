@@ -19,6 +19,9 @@ function Assert-HermesAction($open,$policy,$loaded,$model,$ttl) {
     }
     $script:cases++
 }
+$coder=@{name='qwen2.5-coder:14b';expires_at=$now.AddMinutes(5).ToString('o')}
+Assert-HermesAction $true both @($ready,$coder) $null
+Assert-HermesAction $false manager @($coder) $coder.name 0
 Assert-HermesAction $true manager @() $manager '30m'
 Assert-HermesAction $true manager @($ready) $null
 Assert-HermesAction $true manager @($expiring) $manager '30m'
@@ -49,5 +52,29 @@ try {
     Remove-Item -LiteralPath $temp
 }
 if ((Get-HermesPreloadMode $temp) -ne 'manager') { throw 'Missing file' }
+$script:cases++
+$loadArgs=Get-HermesWslLoadArgs -Action @{model=$manager;stream=$false;keep_alive='30m'} -PayloadPath 'C:\Users\x\AppData\Local\Temp\hermes-vram-load.json'
+if (!$loadArgs -or $loadArgs -notcontains 'curl' -or $loadArgs -notcontains '@/mnt/c/Users/x/AppData/Local/Temp/hermes-vram-load.json' -or $loadArgs -notcontains '-m') { throw 'Load must run through curl inside WSL' }
+$script:cases++
+foreach ($case in @(
+    @{a=@{model=$manager;keep_alive=0};p='C:\t\x.json'},
+    @{a=@{model='bad name";x';keep_alive='30m'};p='C:\t\x.json'},
+    @{a=@{model=$manager;keep_alive='30m'};p='C:\with space\x.json'},
+    @{a=@{model=$manager;keep_alive='30m'};p='\\server\share\x.json'})) {
+    if (Get-HermesWslLoadArgs -Action $case.a -PayloadPath $case.p) { throw "Unsafe or unload action must not use WSL load: $($case.a.model) $($case.p)" }
+    $script:cases++
+}
+$expectedDelays=@{0=15;1=15;2=30;3=60;4=120;5=240;6=300;7=300;50=300;1000=300}
+foreach ($key in $expectedDelays.Keys) {
+    $got=Get-HermesRetryDelay -Failures $key
+    if ($got -ne $expectedDelays[$key]) { throw "Retry delay for $key failures: expected $($expectedDelays[$key]), got $got" }
+    $script:cases++
+}
+if ((Get-HermesRetryDelay -Failures -3) -ne 15) { throw 'Negative failures must use base delay' }
+$script:cases++
+if ((Get-HermesRetryDelay -Failures 2 -BaseSeconds 10 -MaxSeconds 25) -ne 20 -or (Get-HermesRetryDelay -Failures 3 -BaseSeconds 10 -MaxSeconds 25) -ne 25) { throw 'Custom base/cap' }
+$script:cases++
+# Reset after success: the delay returns to the base value.
+if ((Get-HermesRetryDelay -Failures 0) -ge (Get-HermesRetryDelay -Failures 4)) { throw 'Reset must restore base delay' }
 $script:cases++
 Write-Output "$cases policy checks passed"

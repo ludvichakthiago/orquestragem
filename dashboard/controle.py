@@ -1,5 +1,7 @@
 """Local dashboard capabilities. Only registered folders, local models and Hermes."""
 from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 import hashlib
@@ -15,12 +17,42 @@ import time
 import uuid
 
 import metricas
+import reconciliation
+import contract_runtime
+import attempt_leases
+import task_scheduler
+import task_admission
+import attempt_dispatch
+import worktrees
+import resource_policy
+import handoff_policy
+import quality_gate
+import gate_checks
+import gate_profiles
+import agent_registry
+import project_context
+import integration
+import release_package
+import router
+import task_metrics
+import budget as budget_policy
+import incidents
+import rollback
+import learning
+import medicao
+import capacity
+import regression
+from contracts import ContractError
+
+ENGINE_OPS = ('capacity_check','rule_regression','incident_report','incident_list','rollback','rule_propose','rule_approve','rule_export','route','metrics_record','metrics_summary','budget_grant','budget_status','budget_call','context_save','context_briefing','integrate','package_build','package_approve','task_create','attempt_report','gate_snapshot','gate_check','gate_review','gate_evaluate','gate_apply','attempt_open','attempt_confirm','attempt_replace','worktree_create',
+              'resource_reserve','resource_release','resource_charge','resource_usage','handoff_check')
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "hermes/state"
 ORCA = os.environ.get("ORCA_CLI_COMMAND") or shutil.which("orca") or str(STATE.parents[1] / "Programs/orca/resources/bin/orca.exe")
 GIT = shutil.which("git")
-MODELS = {"qwen3.5:9b-hermes-fast", "gemma4:12b-worker-local", "qwen3.5:4b-worker-local"}
+HEAVY_MODELS = {"qwen3.8:27b"}  # ~21 GB de VRAM: roda sozinho, sob demanda.
+MODELS = {"qwen3.5:9b-hermes-fast", "gemma4:12b-worker-local", "qwen3.5:4b-worker-local", "qwen2.5-coder:14b"} | HEAVY_MODELS
 SECRET = re.compile(r"(?i)(?:github_pat_|gh[pousr]_|sk-|AKIA|xox[baprs]-)[\w-]{12,}|-----BEGIN [^-]*PRIVATE KEY|://[^/\s]+@|(?:password|passwd|senha|api_key|api-key|authorization|access_token|client_secret|token|secret)\s*['\"]?\s*[:=]\s*['\"]?\S{5,}|bearer\s+\S{6,}|[A-Za-z0-9_+/=-]{64,}")
 LOCK = threading.RLock()
 LOCAL = {}
@@ -28,6 +60,48 @@ PENDING = set()
 
 BOOK = STATE / "painel-tarefas.sqlite"
 PEM = re.compile(r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)", re.I | re.S)
+
+
+def handoff_status():
+    """Verifica estado de checkpoints de handoff automático."""
+    CHECKPOINT_DIR = STATE / "orquestragem/checkpoints"
+    import json
+    
+    result = {
+        'automatic_handoff_enabled': True,
+        'continuation_model': 'qwen3.5:9b-hermes-fast',
+        'checkpoint_dir_exists': CHECKPOINT_DIR.exists(),
+        'active_checkpoints': [],
+        'codex_quota_status': 'indisponível'
+    }
+    
+    if CHECKPOINT_DIR.exists():
+        checkpoints = sorted(CHECKPOINT_DIR.glob("checkpoint_*.json"), 
+                           key=lambda p: p.stat().st_mtime, reverse=True)[:10]
+        for cp in checkpoints:
+            try:
+                with open(cp) as f:
+                    data = json.load(f)
+                item = {
+                    'name': cp.name,
+                    'task_preview': (data.get('task', '') or '')[:80],
+                    'model_previous': data.get('model'),
+                    'created_at': datetime.fromtimestamp(data.get('created_at')).strftime('%d/%m %H:%M'),
+                    'status': data.get('status')
+                }
+                result['active_checkpoints'].append(item)
+            except Exception:
+                continue
+    
+    try:
+        metrics = metricas.collect()
+        codex_usage = metrics.get('codex', {}).get('session_quota', 0)
+        result['codex_quota_status'] = f"{codex_usage:.1f}% usado" if codex_usage is not None else 'indisponível'
+    except Exception:
+        pass
+    
+    return result
+
 
 
 def clean(value):
@@ -53,12 +127,14 @@ def projects():
 @contextmanager
 def db():
     STATE.mkdir(parents=True, exist_ok=True)
+    contract_runtime.store(BOOK)
     with closing(sqlite3.connect(BOOK, timeout=4)) as conn, conn:
         conn.row_factory = sqlite3.Row
         conn.execute("""CREATE TABLE IF NOT EXISTS log(
             id TEXT PRIMARY KEY, project TEXT, started INTEGER, finished INTEGER,
             status TEXT, files TEXT, reason TEXT)""")
         conn.execute("CREATE TABLE IF NOT EXISTS reviews(project TEXT PRIMARY KEY, digest TEXT, at INTEGER)")
+        conn.execute('BEGIN IMMEDIATE')
         yield conn
 
 
@@ -153,6 +229,10 @@ def model_action(name,load):
             raise ValueError('Altere a pré-carga para Sob demanda antes de liberar este modelo.')
     if not load and (PENDING or IMAGE_LOCK.locked()):
         raise ValueError('Aguarde a tarefa do painel terminar.')
+    if load and name in HEAVY_MODELS:
+        loaded={m.get('name') for m in ollama('ps').get('models',[]) if isinstance(m,dict)}
+        if loaded-{name}:
+            raise ValueError('Libere os outros modelos antes de carregar o modelo pesado.')
     r=ollama('generate',dict(model=name,stream=False,keep_alive='10m' if load else 0))
     if not r.get('done'):
         raise ValueError("Aguarde a atualização do Ollama.")
@@ -237,18 +317,53 @@ def auto_review(folder,files):
     return 'Revise o layout no editor. Teste visual não aprovado.'
 
 
+def delivery_checked(folder):
+    # Check a local receipt only. Never run the selected project's tests from the server.
+    validator=STATE.parent/'skills/devops/orca-gestor/scripts/validar_entrega.py'
+    if not validator.is_file():
+        return False
+    args=[os.sys.executable,'-I','-B',str(validator),'--check']
+    if (folder/'tests/test_filtro.py').is_file():
+        args.append('--filtro')
+    try:
+        return subprocess.run(args,cwd=folder,capture_output=True,timeout=5,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)).returncode==0
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+
+
 def finish(task,folder,before,status,reason):
     try:
         after=changes(folder)
         files=[f for f in set(before)|set(after) if before.get(f)!=after.get(f)]
     except Exception:
         files=[]
-    if status=='done' and 'dashboard.html' in files:
+    panel_change=any(f=='dashboard.html' or f.startswith(('dashboard/','tests/test_','scripts/'))
+                     for f in files)
+    if (status=='done' and panel_change and (folder/'dashboard/controle.py').is_file()
+            and (folder/'dashboard.html').is_file() and not delivery_checked(folder)):
+        status='failed'
+        reason='Entrega sem validação aprovada. Peça ao Hermes para rodar validar_entrega.py e corrigir as falhas.'
+        with LOCK:
+            key=(str(folder),task)
+            LOCAL[key]=reason+'\n\nRelato do agente sem confirmação\n'+LOCAL.get(key,'')
+    elif status=='done' and 'dashboard.html' in files:
         try:
             reason=auto_review(folder,files)
+            if reason and not reason.startswith('Layout verificado'):
+                status='failed'
         except Exception:
+            status='failed'
             reason='Revisão visual não concluída. Verifique a ponte.'
     with db() as conn:
+        with LOCK:
+            report=LOCAL.get((str(folder),task))
+        contract_runtime.settle(contract_runtime.store(BOOK),conn,task,status,reply=report)
+        objects=contract_runtime.store(BOOK).catalog(conn)
+        aid=str(uuid.uuid5(uuid.UUID(contract_runtime.ident(task)),'attempt-1'))
+        if aid in objects and objects[aid]['data']['state']=='unknown':
+            status='unknown'
+            reason='Resultado do envio incerto. Confira o Orca antes de reenviar.'
         conn.execute("UPDATE log SET finished=?,status=?,files=?,reason=? WHERE id=?",
                      (int(time.time()),status,json.dumps(sorted(files)),reason,task))
 
@@ -258,6 +373,12 @@ def monitor(task,folder,message,fresh):
     status,reason='failed','Não foi possível iniciar o Hermes no Orca. Confira o projeto cadastrado.'
     try:
         before=changes(folder)
+        with db() as conn:
+            contract_runtime.capture_checkpoint(contract_runtime.store(BOOK),conn,task,'prepared')
+            contract_runtime.advance(contract_runtime.store(BOOK),conn,task,'dispatched')
+            attempt_id=str(uuid.uuid5(uuid.UUID(contract_runtime.ident(task)),'attempt-1'))
+            lease=attempt_leases.claim(contract_runtime.store(BOOK),attempt_id,ttl=120,conn=conn)
+            lease_token=lease['fencing_token']
         with LOCK:
             sid=None if fresh else LOCAL.get(str(folder))
         if not sid:
@@ -270,18 +391,29 @@ def monitor(task,folder,message,fresh):
         else:
             orca(folder,'agent','send',sid,'--text',message)
         reason='Confirme o resultado no Orca antes de tentar de novo.'
+        with db() as conn:
+            contract_runtime.receipt(contract_runtime.store(BOOK),conn,task,sid)
+            contract_runtime.advance(contract_runtime.store(BOOK),conn,task,'running')
+            contract_runtime.capture_checkpoint(contract_runtime.store(BOOK),conn,task,'provider_confirmed')
+        seen_prompt=False
         for _ in range(300):
             time.sleep(3)
+            attempt_leases.renew(contract_runtime.store(BOOK),attempt_id,lease_token,ttl=120)
             a=orca(folder,'agent','read',sid,'--limit','100')
             entries=a.get('entries',[])
             last=next((i for i,e in reversed(list(enumerate(entries))) if e.get('role')=='user'),None)
+            if last is not None:
+                seen_prompt=entries[last].get('text','').strip().splitlines()==message.strip().splitlines()
             # On a cold ACP start Orca exposes the opening message before any turn state.
             if not a.get('state') or a.get('state') in ('working','queued','starting'):
                 continue
-            if last is None or entries[last].get('text','').strip().splitlines()!=message.strip().splitlines():
+            if not seen_prompt:
                 continue
-            reply='\n'.join(e.get('text','') for e in entries[last+1:] if e.get('role')=='assistant')
-            if reply and a.get('state')=='done' and not any(e.get('kind')=='status' and e.get('tone')=='error' for e in entries[last+1:]):
+            if last is None and not (a.get('limited') or len(entries)==100):
+                continue
+            recent=entries[last+1:] if last is not None else entries
+            reply=next((e.get('text','') for e in reversed(recent) if e.get('role')=='assistant' and e.get('text')),'')
+            if reply and a.get('state')=='done' and not any(e.get('kind')=='status' and e.get('tone')=='error' for e in recent):
                 status,reason='done',''
                 with LOCK:
                     LOCAL[(str(folder), task)]=clean(reply)[:12000]
@@ -306,6 +438,8 @@ def chat(folder,message,fresh):
         if str(folder) in PENDING:
             raise ValueError('Já há uma mensagem em execução neste projeto.')
         with db() as conn:
+            contract_runtime.begin(contract_runtime.store(BOOK),conn,task,folder,message)
+            contract_runtime.capture_checkpoint(contract_runtime.store(BOOK),conn,task,'prepared')
             conn.execute("INSERT INTO log VALUES(?,?,?,NULL,'running','[]','')",(task,folder.name,int(time.time())))
         PENDING.add(str(folder))
     try:
@@ -314,6 +448,7 @@ def chat(folder,message,fresh):
         with LOCK:
             PENDING.discard(str(folder))
         with db() as conn:
+            contract_runtime.settle(contract_runtime.store(BOOK),conn,task,'failed')
             conn.execute("UPDATE log SET status='failed',finished=?,reason=? WHERE id=?",
                          (int(time.time()),"O monitor não iniciou.",task))
         raise ValueError("Não foi possível iniciar o monitor local.") from exc
@@ -321,16 +456,312 @@ def chat(folder,message,fresh):
 
 
 def history(folder):
+    expired_attempts=set(attempt_leases.expired(contract_runtime.store(BOOK)))
     with db() as conn:
         rows=conn.execute("SELECT * FROM log WHERE project=? ORDER BY started DESC LIMIT 30",(folder.name,)).fetchall()
+        objects=contract_runtime.store(BOOK).catalog(conn)
     out=[]
     for row in rows:
         item=dict(row)
         item['files']=json.loads(row['files'])
+        try:
+            entry=objects.get(contract_runtime.ident(row['id']))
+        except (ValueError,AttributeError,TypeError):
+            entry=None  # Historical rows need not use the new UUID contract.
+        if entry:
+            item['contract_state']=entry['data']['state']
+            item['delivery_decision']=entry['data']['delivery_decision']
+            aid=str(uuid.uuid5(uuid.UUID(entry['data']['id']),'attempt-1'))
+            item['monitor_lease_expired']=aid in expired_attempts
         if item['status']=='running' and str(folder) not in PENDING:
             item.update(status='unknown',reason='Monitoramento interrompido. Confira o Orca.')
         out.append(item)
     return out
+
+
+def reconcile(folder, attempt_id=None):
+    """Read persisted Orca sessions; optionally scope work to one exact Attempt ID."""
+    store=contract_runtime.store(BOOK)
+    pending=[]
+    if attempt_id is not None:
+        try:
+            attempt_id=contract_runtime.ident(attempt_id)
+        except (TypeError,ValueError):
+            raise ValueError('Tentativa inválida.') from None
+    for entry in store.catalog().values():
+        if (entry['kind']!='Attempt' or (attempt_id is not None and entry['data']['id']!=attempt_id)
+                or entry['data']['state'] not in ('unknown','dispatched','running')):
+            continue
+        attempt=entry['data']
+        expected_project=str(uuid.uuid5(uuid.NAMESPACE_URL,str(folder.resolve()).casefold()))
+        if attempt['project_id']!=expected_project:
+            continue
+        session=attempt.get('provider_refs',{}).get('orca_session_id')
+        if not session:
+            pending.append({'task':attempt['task_id'],'decision':'uncertain','reason':'provider session missing'})
+            continue
+        try:
+            observed_raw=orca(folder,'agent','read',session,'--limit','100')
+            if observed_raw.get('orcaSessionId')!=session:
+                raise ValueError('provider session mismatch')
+            entries=observed_raw.get('entries')
+            complete=observed_raw.get('limited') is False and type(entries) is list and len(entries)<100
+            matches=[]
+            if type(entries) is list:
+                for index,item in enumerate(entries):
+                    if type(item) is dict and item.get('role')=='user' and type(item.get('text')) is str:
+                        digest=hashlib.sha256(item['text'].encode('utf-8')).hexdigest()
+                        if digest==attempt['input_digest']['value']:
+                            matches.append(index)
+            state=observed_raw.get('state')
+            reply=''
+            prompt_digest=None
+            if complete and len(matches)==1:
+                index=matches[0]
+                prompt_digest=attempt['input_digest']['value']
+                recent=entries[index+1:]
+                if not any(e.get('kind')=='status' and e.get('tone')=='error' for e in recent if type(e) is dict):
+                    reply=next((e.get('text','') for e in reversed(recent)
+                                if type(e) is dict and e.get('role')=='assistant' and type(e.get('text')) is str),'')
+            observed={'state':state if type(state) is str else 'unknown','session_id':session,
+                      'prompt_digest':prompt_digest,'transcript_complete':complete and len(matches)==1}
+            with store.transaction() as conn:
+                result=reconciliation.reconcile_attempt(store,attempt['id'],observed,
+                    reply_text=clean(reply)[:12000] if reply else None,conn=conn)
+                if result.get('decision')=='reported_inconclusive':
+                    conn.execute("UPDATE log SET status='done',finished=?,reason=? WHERE id=?",
+                        (int(time.time()),'Resposta recuperada; entrega continua pendente.',attempt['task_id'].replace('-','')))
+            pending.append({'task':attempt['task_id'],'decision':result['decision'],'reason':result['reason']})
+        except Exception as exc:
+            pending.append({'task':attempt['task_id'],'decision':'uncertain','reason':'orca_read_failed:'+type(exc).__name__})
+    return {'checked':len(pending),'results':pending}
+
+
+def engine(folder,op,req):
+    """Thin, validated bridge to the durable engine. Dispatching to a provider stays with the caller."""
+    store=contract_runtime.store(BOOK)
+    project_id=str(uuid.uuid5(uuid.NAMESPACE_URL,str(folder.resolve()).casefold()))
+    for key in ('executor','input_digest','provider_refs','fallback_context'):
+        if key in req and not isinstance(req[key],dict):
+            raise ValueError('Campo inválido: '+key)
+    if 'chain' in req and not (isinstance(req['chain'],list) and all(isinstance(i,dict) for i in req['chain'])):
+        raise ValueError('Campo inválido: chain')
+
+    def owned(attempt_id):
+        entry=store.catalog().get(attempt_id,{})
+        if entry.get('kind')!='Attempt' or entry['data']['project_id']!=project_id:
+            raise ValueError('Tentativa não pertence a este projeto.')
+
+    def open_attempt_ids(task_id):
+        return [e['data']['id'] for e in store.catalog().values()
+                if e['kind']=='Attempt' and e['data']['task_id']==task_id
+                and e['data']['project_id']==project_id and e['data']['state'] in attempt_dispatch.OPEN_STATES]
+
+    def release_replaced(task_id,before):
+        """Free resources of attempts that a successful handoff cancelled."""
+        for attempt_id in before:
+            if store.get(attempt_id)['state']=='cancelled':
+                resource_policy.release(store,attempt_id)
+    def worktree_of(attempt):
+        """The caller never supplies a path: it is derived from the Attempt itself."""
+        folder_wt=STATE/'orquestragem/worktrees'/attempt['task_id']
+        return folder_wt/('a%d'%attempt['number']),folder_wt/('a%d.json'%attempt['number'])
+    if op=='capacity_check':
+        # The engine measures; neither the measurement nor the limits ever come from the caller.
+        usage=resource_policy.usage(store)
+        measured=medicao.measure()
+        outside=medicao.external_usage(measured,usage) if measured else None
+        decision=capacity.admit_load(outside,usage,req.get('model')) if isinstance(req.get('model'),str) else None
+        if decision is None:
+            raise ValueError('Campo inválido: model')
+        return dict(decision,measured=bool(measured),overlaps=capacity.overlap_report(usage))
+    if op=='rule_regression':
+        # The engine runs the owner's test profile; the caller never reports the result.
+        return regression.run_regression(store,project_id,req.get('rule_id'),folder,req.get('profile'))
+    if op=='incident_report':
+        return incidents.report_incident(store,project_id,req.get('source'),req.get('severity'),
+            req.get('summary'),req.get('evidence_digest'),req.get('request_id'))
+    if op=='incident_list':
+        return incidents.list_incidents(store,project_id)
+    if op=='rollback':
+        return rollback.rollback_integration(store,project_id,folder,req.get('integration_id'),
+            req.get('approver_id'),req.get('token'))
+    if op=='rule_propose':
+        return learning.propose_rule(store,project_id,req.get('text'),req.get('source_task_ids'),req.get('request_id'))
+    if op=='rule_approve':
+        return learning.approve_rule(store,req.get('rule_id'),req.get('approver_id'),req.get('token'),project_id=project_id)
+    if op=='rule_export':
+        # The destination is fixed by the engine; the caller never supplies a path.
+        return {'exported':learning.export_rules(store,project_id,STATE/'orquestragem/regras-hermes.md')}
+    if op=='route':
+        grants=[g for g in budget_policy.status(store,project_id)['grants'] if g['active'] and g['remaining_tokens']>0]
+        left=max([g['remaining_tokens'] for g in grants],default=0)
+        return router.route(req.get('task_kind'),req.get('requirements') or {},usage=resource_policy.usage(store),
+            external_authorized=bool(grants),budget_left_tokens=left if grants else None)
+    for key in ('attempt_id','task_id','request_id'):
+        if key in req and op in ('metrics_record','metrics_summary','budget_call','resource_reserve') and not isinstance(req[key],str):
+            raise ValueError('Campo inválido: '+key)
+    if op in ('metrics_record','resource_reserve') and not isinstance(req.get('request_id'),str):
+        raise ValueError('Campo inválido: request_id')
+    if op=='metrics_record':
+        if str(req.get('request_id')).startswith('engine:'):
+            raise ValueError('request_id com prefixo reservado engine:')
+        owned(req.get('attempt_id'))
+        attempt=store.get(req['attempt_id'])
+        return task_metrics.record(store,attempt['task_id'],req['attempt_id'],latency_ms=req.get('latency_ms'),
+            outcome=req.get('outcome'),tokens=req.get('tokens'),model=req.get('model'),
+            cost_micro_usd=req.get('cost_micro_usd',0),request_id=project_id+':'+str(req.get('request_id')))
+    if op=='metrics_summary':
+        mine={e['data']['id'] for e in store.catalog().values() if e['kind']=='Task' and e['data']['project_id']==project_id}
+        if req.get('task_id') is not None:
+            if req['task_id'] not in mine:
+                raise ValueError('Tarefa não pertence a este projeto.')
+            return task_metrics.summary(store,req['task_id'])
+        return {k:v for k,v in task_metrics.summary(store).items() if k in mine}
+    if op=='budget_grant':
+        # No clock from the caller: expiry always uses the engine clock.
+        return budget_policy.grant_external(store,project_id,req.get('provider'),req.get('max_tokens'),
+            req.get('max_cost_micro_usd'),req.get('expires_in_h'),req.get('approver_id'),req.get('token'))
+    if op=='budget_status':
+        return budget_policy.status(store,project_id)
+    if op=='budget_call':
+        # Spending needs an Attempt of this project, so a bare caller cannot drain the owner's budget.
+        owned(req.get('attempt_id'))
+        return budget_policy.authorize_call(store,project_id,req.get('provider'),req.get('tokens'),req.get('request_id'),
+            cost_micro_usd=req.get('cost_micro_usd',0))
+    if op=='context_save':
+        return project_context.save(store,project_id,req.get('notes'),req.get('author'))
+    if op=='context_briefing':
+        return project_context.briefing(store,project_id)
+    if op=='integrate':
+        # allow_protected is never accepted from the caller: protected branches stay owner-only.
+        return integration.integrate(store,project_id,folder,req.get('task_id'),req.get('target_branch'))
+    if op=='package_build':
+        return release_package.build_package(store,project_id,folder,req.get('task_id'))
+    if op=='package_approve':
+        return release_package.approve(store,project_id,req.get('artifact_id'),req.get('approver_id'),
+            req.get('token'),req.get('decision'))
+    if op=='task_create':
+        def items(name,keys):
+            value=req.get(name)
+            if not (isinstance(value,list) and value and all(isinstance(i,dict) for i in value)):
+                raise ValueError('Campo inválido: '+name)
+            return [{k:i.get(k) for k in keys} for i in value]
+        criteria=items('acceptance_criteria',('id','description','required_evidence_kinds'))
+        if any(not (isinstance(c['required_evidence_kinds'],list) and c['required_evidence_kinds']) for c in criteria):
+            raise ValueError('Campo inválido: required_evidence_kinds (exija ao menos um tipo por critério)')
+        budget=req.get('max_attempts',2)
+        if type(budget) is not int or not 1<=budget<=5:
+            raise ValueError('Campo inválido: max_attempts')
+        kind=req.get('kind','implementation')
+        request=req.get('request_id')
+        if request is not None and not (isinstance(request,str) and 1<=len(request)<=100):
+            raise ValueError('Campo inválido: request_id')
+        tid=str(uuid.uuid5(uuid.UUID(project_id),'task:'+request)) if request else str(uuid.uuid4())
+        value=dict(contract_runtime.envelope(project_id,tid),revision=1,kind=kind,
+            requirements=items('requirements',('id','text')),acceptance_criteria=criteria,dependencies=[],
+            state='draft',delivery_decision='not_applicable' if kind=='analysis' else 'pending',
+            policy_ref='fabrica-engine-v1',retry_budget={'max_attempts':budget,'used_attempts':0})
+        with store.transaction() as conn:
+            known=store.catalog(conn).get(tid)
+            if known:
+                same=all(known['data'].get(k)==value[k] for k in ('kind','requirements','acceptance_criteria','retry_budget'))
+                if not same:
+                    raise ValueError('request_id ja usado por outra tarefa')
+                return {'task_id':tid,'revision':known['data']['revision'],'replay':True}
+            store.insert('Task',value,conn=conn)
+            store.transition('Task',tid,'ready',expected_revision=1,conn=conn)
+            return {'task_id':tid,'revision':store.get(tid,conn=conn)['revision']}
+    if op in ('gate_snapshot','gate_check','gate_review'):
+        owned(req.get('attempt_id'))
+        attempt=store.get(req['attempt_id'])
+        criteria=req.get('criterion_ids',[])
+        if not (isinstance(criteria,list) and all(isinstance(c,str) for c in criteria)):
+            raise ValueError('Campo inválido: criterion_ids')
+        path,meta=worktree_of(attempt)
+        if op=='gate_review':
+            reviewer=agent_registry.authenticate(store,req.get('agent_id'),req.get('token'),'reviewer')
+            return gate_checks.record_review(store,attempt['id'],reviewer,req.get('result'),criteria,
+                req.get('notes'),kind=req.get('kind','review'))
+        if not path.is_dir() or not meta.is_file():
+            raise ContractError('worktree missing for attempt; create it with worktree_create')
+        if op=='gate_snapshot':
+            base=json.loads(meta.read_text(encoding='utf8'))['base_commit']
+            return gate_checks.snapshot_worktree(store,attempt['id'],path,base,
+                author_id=attempt['executor']['agent'])
+        return gate_profiles.run_profile(store,attempt['id'],folder.name,req.get('profile'),path,criteria)
+    if op=='gate_evaluate':
+        return quality_gate.evaluate(store,project_id,req.get('task_id'))
+    if op=='gate_apply':
+        return quality_gate.apply(store,project_id,req.get('task_id'))
+    if op=='resource_usage':
+        # Totals stay global (the GPU is shared); the per-attempt list shows only this project.
+        usage=resource_policy.usage(store)
+        usage['active']=[r for r in usage['active'] if r.get('project_id')==project_id]
+        return usage
+    if op in ('resource_reserve','resource_release','resource_charge'):
+        owned(req.get('attempt_id'))
+        if op=='resource_release':
+            return {'released':resource_policy.release(store,req['attempt_id'])}
+        if op=='resource_charge':
+            return resource_policy.charge_tokens(store,req['attempt_id'],req.get('tokens'))
+        return resource_policy.reserve(store,project_id,req['attempt_id'],project_id+':'+req['request_id'],
+            model=req.get('model'),tokens=req.get('tokens'))
+    if op=='handoff_check':
+        before=open_attempt_ids(req.get('task_id'))
+        result=handoff_policy.handoff_if_needed(store,project_id,req.get('task_id'),
+            chain=req.get('chain'),request_id=req.get('request_id'),input_digest=req.get('input_digest'),
+            signal_text=req.get('signal_text'),fallback_context=req.get('fallback_context'))
+        if result['action']=='replace':
+            release_replaced(req.get('task_id'),before)
+        return result
+    if op=='attempt_open':
+        return attempt_dispatch.open_attempt(store,project_id,req.get('task_id'),
+            executor=req.get('executor'),request_id=req.get('request_id'),
+            input_digest=req.get('input_digest'),expected_task_revision=req.get('expected_revision'))
+    if op=='attempt_report':
+        owned(req.get('attempt_id'))
+        current=store.get(req['attempt_id'])
+        if 'lease_expires_at' not in current:  # first live call takes the monitor lease
+            current=attempt_leases.claim(store,req['attempt_id'])
+        already=current.get('state')=='reported'
+        try:
+            started=datetime.fromisoformat(str(current['created_at']).replace('Z','+00:00'))
+            latency=max(0,int((datetime.now(timezone.utc)-started).total_seconds()*1000))
+        except (KeyError,ValueError):
+            latency=0
+        model=(current.get('executor') or {}).get('model')
+        with store.transaction() as db:  # report and metric commit together or not at all
+            result=current if already else attempt_dispatch.report(store,req['attempt_id'],current['fencing_token'],conn=db)
+            # reserved 'engine:' prefix: a manual metrics_record cannot occupy this id; replay is idempotent
+            metric_id=project_id+':engine:report:'+req['attempt_id']
+            task_metrics._ensure(db)
+            if not db.execute('SELECT 1 FROM contract_task_metrics WHERE request_id=?',(metric_id,)).fetchone():
+                task_metrics.record(store,current['task_id'],req['attempt_id'],latency_ms=latency,
+                    outcome='success',tokens=0,model=model if isinstance(model,str) and model.strip() else 'unknown',
+                    request_id=metric_id,conn=db)
+        return result
+    if op=='attempt_confirm':
+        owned(req.get('attempt_id'))
+        return attempt_dispatch.confirm_dispatch(store,req.get('attempt_id'),
+            expected_revision=req.get('expected_revision'),provider_refs=req.get('provider_refs'))
+    if op=='attempt_replace':
+        before=open_attempt_ids(req.get('task_id'))
+        result=attempt_dispatch.replace_executor(store,project_id,req.get('task_id'),
+            new_executor=req.get('executor'),request_id=req.get('request_id'),
+            reason=req.get('reason'),input_digest=req.get('input_digest'),
+            fallback_context=req.get('fallback_context'))
+        release_replaced(req.get('task_id'),before)
+        return result
+    entry=store.catalog().get(req.get('task_id') if isinstance(req.get('task_id'),str) else '',{})
+    if entry.get('kind')!='Task' or entry['data']['project_id']!=project_id:
+        raise ValueError('Tarefa não pertence a este projeto.')
+    base=STATE/'orquestragem/worktrees'
+    made=worktrees.create(folder,base,req.get('task_id'),req.get('number'))
+    meta=base/req['task_id']/('a%d.json'%req['number'])
+    if not meta.exists():  # remembers the base so the deliverable diff is reproducible
+        meta.write_text(json.dumps({'base_commit':made['base_commit'],'branch':made['branch']}),encoding='utf8')
+    return made
 
 
 def control(req):
@@ -340,6 +771,16 @@ def control(req):
     if not folder:
         raise ValueError('Projeto inválido.')
     op=req.get('action')
+    if op=='task_plan':
+        project_id=str(uuid.uuid5(uuid.NAMESPACE_URL,str(folder.resolve()).casefold()))
+        return task_scheduler.plan(contract_runtime.store(BOOK),project_id,max_parallel=1)
+    if op=='task_admit':
+        project_id=str(uuid.uuid5(uuid.NAMESPACE_URL,str(folder.resolve()).casefold()))
+        return task_admission.admit(contract_runtime.store(BOOK),project_id,
+            req.get('task_id'),expected_revision=req.get('expected_revision'),
+            request_id=req.get('request_id'),max_parallel=1)
+    if op in ENGINE_OPS:
+        return engine(folder,op,req)
     if op=='send':
         return chat(folder,req.get('message'),req.get('fresh') is True)
     if op=='poll':
@@ -347,6 +788,8 @@ def control(req):
         with LOCK:
             reply=LOCAL.get((str(folder),task),'') if isinstance(task,str) else ''
         return dict(history=history(folder),reply=reply)
+    if op=='reconcile':
+        return reconcile(folder,req.get('attempt_id'))
     if op=='mode':
         if req.get('mode') not in ('manager','both','demand') or not metricas.set_mode(req['mode']):
             raise ValueError('Configuração do monitor indisponível.')
@@ -368,7 +811,11 @@ def overview():
         installed=inventory()
     except Exception:
         installed=[]
-    return dict(metrics=metricas.collect(),usage=usage(),projects=list(projects()),installed=installed)
+    
+    # Adiciona status de handoff automatico
+    handoff = handoff_status()
+    
+    return dict(metrics=metricas.collect(),usage=usage(),projects=list(projects()),installed=installed,handoff=handoff)
 
 
 IMAGE_LOCK=threading.Lock()
@@ -397,3 +844,4 @@ def vision(payload):
         return {"response":clean(info["response"])[:4000],"receipt":receipt["id"]}
     finally:
         IMAGE_LOCK.release()
+

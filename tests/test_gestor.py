@@ -30,10 +30,31 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(g.run(self.db, task="Analise o layout")["error"], "visual_evidence_required")
 
     def test_one_verification_nudge(self):
-        data = {"hook_event_name": "pre_verify", "extra": {"changed_paths": ["dashboard.html"]}}
+        data = {"hook_event_name": "pre_verify", "cwd":str(g.DB.parent), "extra": {"changed_paths": ["dashboard.html"]}}
         self.assertEqual(g.hook(data)["action"], "continue")
         data["extra"]["attempt"] = 1
         self.assertEqual(g.hook(data), {})
+
+    def test_panel_requires_real_evidence(self):
+        root = g.DB.parent
+        (root/'dashboard').mkdir()
+        (root/'dashboard/controle.py').touch()
+        (root/'dashboard.html').touch()
+        (root/'tests').mkdir()
+        (root/'tests/test_filtro.py').touch()
+        data = dict(hook_event_name='pre_verify', cwd=str(root),
+                    extra=dict(changed_paths=['dashboard.html'], final_response='teste OK '+'a'*32))
+        with patch.object(g.subprocess,'run') as proc:
+            proc.return_value.returncode=1
+            for i in (0,1):
+                data['extra']['attempt']=i
+                self.assertIn('--filtro',g.hook(data)['message'])
+                self.assertIn('--check',proc.call_args.args[0])
+            proc.return_value.returncode=0
+            self.assertEqual(g.hook(data),{})
+            proc.return_value.returncode=1
+            data['extra']['attempt']=2
+            self.assertEqual(g.hook(data),{})
 
     def test_known_test_result_and_recovery_only(self):
         data = {"hook_event_name":"post_tool_call", "tool_input":{"command":"node tests/vram.cjs"},

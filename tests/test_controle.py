@@ -181,13 +181,34 @@ class ControlTests(unittest.TestCase):
                 continue
             self.assertFalse(response["reply"])
 
+    def test_long_task_keeps_seen_prompt(self):
+        task=panel.chat(self.root,"edit",True)["task"]
+        self.orca.side_effect=[
+            {"outcome":{"sessionId":"89bf76b4-97d2-4acd-82b8-1868c43da82d"}},
+            {"state":"working","entries":[{"role":"user","text":"edit"}]},
+            {"state":"done","limited":True,"entries":[{"role":"assistant","text":"result"}]}]
+        with patch.object(panel,"changes",return_value={}):
+            panel.monitor(task,self.root,"edit",True)
+        self.assertEqual(panel.LOCAL[str(self.root),task],"result")
+
+    def test_unverified_claim_is_not_a_success(self):
+        (self.root/'dashboard').mkdir()
+        (self.root/'dashboard/controle.py').touch()
+        (self.root/'dashboard.html').touch()
+        task=panel.chat(self.root, "edit", False)["task"]
+        panel.LOCAL[str(self.root),task]="APROVADO"
+        with patch.object(panel,"changes",return_value={"dashboard.html":"new"}):
+            panel.finish(task,self.root,{},'done','')
+        self.assertEqual(panel.history(self.root)[0]['status'],'failed')
+        self.assertIn("sem validação",panel.LOCAL[str(self.root),task])
+
     def test_monitor_failure_does_not_expose_exception(self):
         task = panel.chat(self.root, "inspect", False)["task"]
         self.orca.side_effect = RuntimeError("synthetic private exception")
         panel.monitor(task, self.root, "inspect", False)
         self.assertFalse(panel.PENDING)
         history = panel.history(self.root)
-        self.assertEqual(history[0]["status"], "failed")
+        self.assertEqual(history[0]["status"], "unknown")
         self.assertNotIn("synthetic private exception", str(history))
 
     def test_thread_failure_releases_pending(self):

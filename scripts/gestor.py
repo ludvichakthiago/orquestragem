@@ -139,14 +139,30 @@ def hook(data):
         return {}
     if data.get("hook_event_name") == "pre_verify":
         changed = extra.get("changed_paths") or []
-        if not changed or extra.get("attempt", 0) != 0:
+        attempt = extra.get("attempt", 0)
+        if not changed or attempt >= 2:
             return {}
-        response = str(extra.get("final_response", ""))
-        if re.search(r"\b[a-f0-9]{32}\b", response) and re.search(r"teste|valida|passou", response, re.I):
+        root = Path(data.get("cwd") or os.getcwd())
+        if (root/"dashboard/controle.py").is_file() and (root/"dashboard.html").is_file():
+            validator = HERE/"validar_entrega.py"
+            filt = (root/"tests/test_filtro.py").is_file()
+            options = ["--filtro"] if filt else []
+            try:
+                result = subprocess.run([sys.executable, "-I", "-B", str(validator), "--check", *options],
+                                        cwd=root, capture_output=True, timeout=4)
+                if result.returncode == 0:
+                    return {}
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return {"action":"continue","message":
+                    f"Sem aprovação da versão atual. Rode python -I -B {validator.as_posix()} {' '.join(options)}. "
+                    "Corrija falhas e valide novamente. Após duas tentativas sem avanço, peça ajuda e relate bloqueio."}
+        if attempt:
             return {}
         visual = any(str(p).lower().endswith((".html", ".tsx", ".vue", ".css")) for p in changed)
         return {"action": "continue", "message":
-                "Após editar, valide os arquivos no alvo real e execute os testes pertinentes uma vez. "
+                "Confira sintaxe, módulos de teste alterados isoladamente e suíte. Para UI interaja no navegador. "
+                "Corrija e repita. Após duas correções sem progresso peça ajuda. "
                 "Se já fez, não duplique. Respeite limites do pedido. "
                 + ("Confira a tela com revisao_visual.py e a referência real." if visual else
                    "Peça crítica independente de trechos seguros via gestor.py --category review.")}
@@ -157,6 +173,10 @@ def hook(data):
     else:
         text = str(msg or "")[:4000]
         image = bool(re.search(r"(?i)\[image\b|\.(png|webp|jpe?g)\b", text))
+    if "dashboard.html" in text.lower() and not image:
+        return {"context": f"Após editar o painel execute python -I -B {HERE.as_posix()}/validar_entrega.py "
+                "na raiz do projeto. Para filtro de histórico use --filtro. Verifique Edge e módulos isolados. "
+                "Se REPROVADO, corrija e repita. Sem APROVADO não afirme conclusão. Não delegue se proibido."}
     category = "visual" if image else classify(text)
     if category == "planning" and not re.search("agente|orca|deleg|planej|arquitet", text, re.I):
         return {}
@@ -172,7 +192,7 @@ def hook(data):
         "diagnosis": "Verifique o erro real e caminhos efetivos. Em 403 investigue permissões sem solicitar token. Duas hipóteses sem progresso: escale.",
         "review": "Exija artefato, testes e parecer independente sobre trechos reais.",
         "research": "Busque evidências locais no repositório, preserve o alvo e não invente resultados.",
-        "code": "Confira referências e imports. Um editor por arquivo. Teste as alterações no checkout real.",
+        "code": f"Coordene. Para código delegue ao Qwen2.5-Coder local via python -I -B {HERE.as_posix()}/programador.py --task 'pedido curto' --file ABS --lines 1-20, salvo proibição. Revise, integre e teste.",
         "planning": "Separe tarefas independentes sem duplicá-las.",
     }
     return {"context": f"Rota local {category}. {advice[category]} "
@@ -306,10 +326,103 @@ def external(db, key):
     return dict(ok=True, dispatch=key, route=route, state=worker["state"])
 
 
+def detect_codex_quota_exhausted(response=None):
+    """Detecta se Codex parou por cota durante tarefa."""
+    if response is None:
+        return False
+    status = str(response.get('status') or response.get('state', '')).lower()
+    provider = (response.get('provider') or '').lower()
+    # Sinais de cota codex esgotada
+    if any(term in status for term in ['quota exceeded', 'rate limit', 'credits exhausted', 'done']) and \
+       ('codex' in provider or 'openai' in provider):
+        return True
+    return False
+
+
+def create_handoff_checkpoint(task, partial_response=None, attempt=0):
+    """Cria checkpoint parcial para handoff automático."""
+    import uuid
+    CHECKPOINT_DIR = Path(HOME) / "state/orquestragem/checkpoints"
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    
+    if partial_response is None:
+        # Tenta ler checkpoint mais recente não expirado
+        checkpoints = sorted(CHECKPOINT_DIR.glob("checkpoint_*_partial.json"), 
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+        if not checkpoints:
+            return None
+    
+    timestamp = str(int(time.time()))[:14]  # YYYYMMDDHHmmss format without separators
+    checkpoint_id = uuid.uuid4().hex[:8] + f"_{timestamp}"
+    
+    try:
+        with open(CHECKPOINT_DIR / "checkpoint_config.json", 'r') as f:
+            config = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        config = {"max_checkpoint_age_seconds": 7200}  # Default 2 hours
+    
+    try:
+        with open(CHECKPOINT_DIR / "checkpoint_config.json", 'r') as f:
+            config = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        config = {"max_checkpoint_age_seconds": 7200}
+    
+    age_limit = config.get("max_checkpoint_age_seconds", 7200)
+    
+    data = {
+        "task": task or "",
+        "partial_response": partial_response[:15000] if partial_response else "",
+        "created_at": int(time.time()),
+        "age_limit": age_limit,
+        "status": "partial_handoff",
+        "attempt": attempt,
+        "checkpoint_id": checkpoint_id,
+        "model": "qwen2.5-coder:14b"
+    }
+    
+    checkpoint_path = CHECKPOINT_DIR / f"checkpoint_{checkpoint_id}.json"
+    
+    with open(checkpoint_path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    
+    return checkpoint_path
+
+
+def handle_codex_handoff(task=None, partial_response=None, checkpoint_id=None):
+    """Processa handoff automático quando Codex morre mid-task."""
+    
+    if detect_codex_quota_exhausted():
+        # Cria ou recupera checkpoint
+        if checkpoint_id is None and partial_response:
+            checkpoint = create_handoff_checkpoint(task, partial_response)
+            if checkpoint is None:
+                return dict(
+                    ok=False,
+                    status="handoff_failed",
+                    error="checkpoint_creation_failed",
+                    next="Tente --partial com o contexto ou reexecute a tarefa"
+                )
+    
+    # Retorna handoff automático para Qwen local
+    return dict(
+        ok=True,
+        status="handoff_automated",
+        model="qwen3.5:9b-hermes-fast",
+        checkpoint=checkpoint_id if checkpoint_id else "automatic",
+        reason="codex_quota_exhausted_mid_task_handled_automatically",
+        next="Continuando com Qwen 9B local sem intervenção manual"
+    )
+
+
 def run(db, task="", category="auto", file=None, lines=None, image=None, html=None,
         attempt=0, plan=False, author=QWEN):
     sys.path.insert(0, str(HERE))
     import ollama_direto as bridge
+    
+    # Detecta se precisa de handoff automático por cota codex
+    if detect_codex_quota_exhausted() and not partial_response:
+        return handle_codex_handoff(task=task)
+    
     images = image or []
     if (not isinstance(task, str) or len(task) > (1200 if html else 2000) or category not in CATEGORIES or
             type(attempt) is not int or attempt not in (0, 1, 2) or author not in (QWEN, SMALL, GEMMA)

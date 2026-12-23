@@ -1,0 +1,46 @@
+# Uso do motor Orquestragem (fabrica)
+
+O motor guarda o estado, as permissoes e a validacao. O Hermes decide e delega pelo CLI `scripts/fabrica.py`; o dono administra pelo `scripts/fabrica_admin.py`. Uma tarefa so e concluida pelo quality gate, nunca por relato do executor.
+
+## Preparo (dono, uma vez)
+
+1. `python -I -B scripts/fabrica_admin.py init` cria a chave de assinatura e os perfis de comando.
+2. `python -I -B scripts/fabrica_admin.py agent-add NOME --roles reviewer` registra um revisor. O token vai para um arquivo do dono e nunca e impresso.
+3. Reinicie o painel local para carregar as operacoes do motor.
+
+## Fluxo de uma tarefa
+
+Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
+
+| Comando | O que faz |
+|---|---|
+| `plan` | lista tarefas prontas, em espera e a capacidade |
+| `usage` | mostra VRAM, RAM e tokens reservados |
+| `create` | cria uma tarefa pronta com requisitos e criterios (cada criterio exige tipos de evidencia) |
+| `admit` | reserva a vaga de uma tarefa pronta |
+| `open` | abre o Attempt da tarefa admitida |
+| `worktree` | cria o worktree isolado do Attempt |
+| `confirm` | confirma o despacho com as referencias do provedor |
+| `report` | marca o Attempt como reportado; nao conclui nada |
+| `snapshot` | registra o entregavel commitado do worktree |
+| `check` | roda um perfil de teste definido pelo dono |
+| `review` | revisao independente, feita por outro agente registrado |
+| `gate-eval` | veredito do gate, somente leitura |
+| `gate-apply` | aplica o veredito: conclui, repara ou escala |
+| `handoff` | troca o executor se houver sinal de cota ou lease expirada |
+
+Ordem: create, plan, admit, open, worktree, trabalho e commit, confirm, report, snapshot, check, review, gate-apply.
+
+## Decisoes do gate
+
+- `accept`: tarefa concluida.
+- `repair`: volta para `ready`; abra um novo Attempt corrigindo so os criterios que falharam.
+- `escalate`: orcamento de tentativas esgotado; decisao do dono.
+- `wait`: falta evidencia (veja `missing`).
+- `not_ready`: ainda nao ha Attempt reportado com entregavel.
+
+## Regras
+
+- Ninguem revisa o proprio trabalho: o revisor e outro agente registrado.
+- O chamador escolhe so o nome do perfil de teste, nunca o comando.
+- Tokens ficam em arquivo; nao os coloque em chat nem em argumentos.

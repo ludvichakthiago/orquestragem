@@ -1,0 +1,49 @@
+# Roadmap para aprovação
+
+P1.2 (22/12/2026): [memoria e entrega](entrega-p1.2.md) implementada e revisada de forma independente: contexto versionado, integracao com conflitos, pacote reproduzivel com aprovacao ao digest exato e trava de publicacao.
+
+P1.1 (22/12/2026): [quality gate](entrega-quality-gate-p1.1.md) implementado e revisado de forma independente; conclusao so pelo gate, com 339 testes. As 9 tarefas legadas em validating seguem pendentes de decisao do proprietario.
+
+P0.3 avancado em 22/12/2026: [Attempts, fencing, outbox, troca de executor e worktrees](entrega-despacho-p0.3.md) implementados e testados no motor. Falta ligar ao painel/Hermes e a politica global de recursos.
+
+P0.3: [admissao transacional](entrega-admissao-p0.3.md) implementada com reserva e recibo idempotente; despacho externo e isolamento ainda pendentes.
+
+P0.3 iniciado: [consulta de dependencias e capacidade](entrega-scheduler-p0.3.md) implementada, sem despacho automatico. Qwen3 32B registrado em [pendencias](pendencias-modelos-locais.md).
+
+Incremento P0.2: [checkpoints versionados de contexto](entrega-checkpoints-p0.2.md) disponiveis por API e CLI, com 218 testes aprovados. Captura automatica de metadados operacionais integrada ao runtime; ativacao confirmada ao vivo com tres checkpoints. Substituicao de executor e contexto integral independente do provedor permanecem pendentes.
+
+Atualização: [reconciliação segura de tarefas interrompidas](entrega-reconciliacao-segura.md) integrada ao runtime. A consulta é somente leitura e recupera um turno apenas com sessão Orca e hash exatos; entregas ficam pendentes de quality gate. Leases e checkpoints estao ativos; outbox e despacho por DAG continuam pendentes.
+
+Atualização de implementação: validadores executáveis P0.1 e regras puras entregues; [evidências e limites](entrega-contratos-p0.1.md). Integração transacional e migração ainda pendentes.
+
+Atualização 21/12/2026: P0.0 e desenho de P0.1 aprovados e entregues; veja [evidências](entrega-p0.0-p0.1.md) e [contratos](contratos-p0.1.md). A implementação dos contratos e demais etapas permanece proposta.
+
+Referência: [diagnóstico consolidado](diagnostico-fabrica-autonoma.md). Estado: proposto, sem implementação autorizada nesta missão.
+
+A intenção do proprietário vira requisitos e aceitação persistidos; agentes planejam e executam, o motor controla estados e permissões, revisores independentes verificam, e o proprietário aprova entrega e decisões críticas. Reutilizar Orca, Hermes, Ollama e validadores existentes; não criar serviços separados sem necessidade demonstrada.
+
+| Etapa | Entrega proposta | Critérios de aceitação |
+|---|---|---|
+| P0.0 Baseline | Reparar importação e registrar estado anterior | Descoberta Python completa sem erros; VRAM 7/7; mudanças anteriores preservadas; relatório separado de diagnóstico e aprovação de produto. |
+| P0.1 Contratos e autoridade | Definir Task, Attempt, Artifact, Evidence, Approval e Event, versionados; decidir quais estados pertencem ao Orca e quais ao motor | Schema inválido recusado; transição inválida recusada; task/attempt/project correlacionados; worker_done nunca basta para aprovação; persistência antes de confirmar despacho. |
+| P0.2 Recuperação | Máquina de estados durável, checkpoints atômicos, idempotência, leases e reconciliação | Reiniciar antes/depois de despacho e validação sem perder artefatos; detectar expiração; distinguir agente ocioso, morto e estado incerto; não repetir efeito externo incerto; substituir executor preservando contexto. |
+| P0.3 DAG e isolamento | Dependências, admissão e worktrees para edição concorrente | Ciclo recusado; dependente espera gate; limite de concorrência obedecido; resultado antigo cercado por fencing; conflito preserva ambos os trabalhos; operação não autorizada negada. |
+| P1.1 Qualidade e correção | Gates por tipo de tarefa; revisão independente; reparos limitados | Falha de build/teste/aceitação bloqueia entrega; alteração invalida hash; revisor distinto; contagem persiste após reinício; diagnóstico de suíte quebrada pode ser reportado sem aprovar software. |
+| P1.2 Memória e entrega | Contexto versionado por projeto; integração e empacotamento reproduzíveis | Retomar sem conversa anterior; artefato ligado a commit/hash; build reproduzível; revisão de conflitos; aprovação vinculada ao artefato exato; publicar somente arquivos autorizados no clone público. |
+| P2 Eficiência | Router por capacidade/custo; reservas RAM/VRAM/tokens; métricas | Admitir carga dentro dos limites medidos nos 24 GB VRAM/32 GB RAM; sem sobreposição excessiva de modelos; orçamento explícito; fallback externo somente autorizado; medir latência, falhas e custo por tarefa. |
+| P3 Operação contínua | Projetos simultâneos, manutenção e aprendizado verificado | Dois projetos isolados; incidente gera tarefa auditável; rollback preserva dados; aprendizado só com evidência aprovada e avaliação de regressão. |
+
+Dependências: P0.0 → P0.1 → P0.2/P0.3 → P1.1/P1.2 → P2 → P3. Cada etapa entrega código, testes pertinentes, evidência e documentação; só a etapa aprovada inicia. Telegram entra como adaptador de eventos/aprovações após contrato e política; integração GPT-6.2 exige autorização e disponibilidade verificadas. Nenhuma dependência nova é necessária para fechar o diagnóstico; escolhas de dependências futuras exigem justificativa.
+
+Primeiro lote recomendado: P0.0 e desenho dos contratos P0.1, com revisão antes de migrar estado. Decisões para aprovação: escopo desse lote, autoridade Orca versus motor e política de operações sensíveis. Não é necessário definir orçamento pago para começar esse lote local.
+
+P2 (primeira entrega): `router.py` (modelo por capacidade/custo dentro dos limites de VRAM/RAM), `task_metrics.py` (latencia, falhas, tokens e custo por tarefa), `budget.py` (orcamento externo concedido so pelo dono, com expiracao e trilha); operacoes `route`, `metrics_*` e `budget_*` no painel, sem relogio vindo do chamador.
+
+## Arquitetura de agentes e operacao (decisoes de 23/12/2026)
+
+- **Hermes como gestor:** recebe o pedido do dono, separa em tarefas menores com criterios claros, cria no motor (`fabrica create`), delega ao executor e acompanha. Quem aprova e o motor, nao o Hermes.
+- **Camadas:** (1) motor com autoridade e gates; (2) agentes de assinatura, um executa e outro revisa, de familias diferentes quando houver o segundo (Codex previsto); (3) Hermes com modelo local como gestor, triagem e trabalho mecanico; (4) orcamento do P2 decide quando chamar assinatura em vez do local.
+- **Modelos locais:** nao sao revisor unico nem executor das tarefas dificeis. Medicao de 23/12: o qwen3.8:27b errou 5 de 6 achados e perdeu os 4 problemas reais numa revisao de seguranca.
+- **Regras para o Hermes:** correcao do dono vira regra proposta, aprovada pelo dono e so entao instalada na skill ou nas regras do Hermes. Nada de aprendizado silencioso (P3 exige evidencia e regressao).
+- **Ciclo de vida atrelado ao Orca:** painel, monitor de VRAM, gateway e Ollama so rodam com o Orca aberto; ao fechar, tudo que a Orquestragem iniciou e encerrado e o WSL liberado, para a GPU e a RAM ficarem livres para jogos. Desenho e script em `docs/orca-ciclo-de-vida.md`; instalar exige aprovacao do dono.
+- **Pendencia operacional:** a VM do WSL caiu varias vezes em minutos durante a carga do modelo (23/12 00:15-00:36); diagnostico em andamento.

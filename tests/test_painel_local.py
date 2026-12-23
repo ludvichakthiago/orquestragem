@@ -40,6 +40,25 @@ class PanelTests(unittest.TestCase):
         for path in ("/.env", "/../dashboard.html", "/painel_local.py", "/.git/config"):
             self.assertEqual(self.request(path)[0], 404)
 
+    def test_fabrica_endpoint_read_only_and_guarded(self):
+        snap = {"counts": {}, "tasks": {}}
+        with patch.object(panel.fabrica_status, "snapshot", return_value=snap) as call, \
+                patch.object(panel.contract_runtime, "store", return_value=object()):
+            code, body = self.request("/api/fabrica")
+            self.assertEqual((code, json.loads(body)), (200, snap))
+            self.assertEqual(self.request("/api/fabrica?project=nao-existe")[0], 400)
+            self.assertEqual(call.call_count, 1)
+            for headers in ({"Host": "evil.invalid"}, {"Origin": "https://evil.invalid"},
+                            {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual(self.request("/api/fabrica", **headers)[0], 403)
+            self.assertEqual(self.request("/api/fabrica", "POST", **{"X-Painel": "1", "Origin": panel.ORIGIN})[0], 404)
+
+    def test_fabrica_endpoint_failure_is_generic(self):
+        with patch.object(panel.fabrica_status, "snapshot", side_effect=RuntimeError("C:/secret")):
+            code, body = self.request("/api/fabrica")
+        self.assertEqual(code, 503)
+        self.assertNotIn(b"secret", body)
+
     def test_reject_nonlocal(self):
         for headers in ({"Host": "evil.invalid"}, {"Origin": "null"},
                         {"Origin": "https://evil.invalid"}, {"Sec-Fetch-Site": "cross-site"}):

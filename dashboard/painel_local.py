@@ -1,6 +1,7 @@
 """Painel local. Execute python -I -B painel_local.py [--abrir]."""
 
 import http.client
+import csv
 import json
 import os
 from pathlib import Path
@@ -8,17 +9,34 @@ import re
 import shutil
 import subprocess
 import sys
+import socket
 import threading
+import urllib.parse
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import monotonic
 import webbrowser
+
+
+class ExclusiveHTTPServer(ThreadingHTTPServer):
+    """Windows must not let a second panel share an already bound address."""
+    allow_reuse_address = os.name != 'nt'
+
+    def server_bind(self):
+        if os.name == 'nt':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from github_login import get_login_status, handle_login
 import controle
+import contract_runtime
+import fabrica_status
+import saude
+from contracts import ContractError
 
 HOST, PORT = "127.0.0.1", 8765
 ADDRESS = f"{HOST}:{PORT}"
@@ -33,6 +51,7 @@ if not ORCA and os.environ.get("LOCALAPPDATA"):
 NVIDIA = shutil.which("nvidia-smi")
 TASKLIST = shutil.which("tasklist")
 WORKERS = ThreadPoolExecutor(max_workers=6)
+
 
 
 def command(program, *args):
@@ -52,6 +71,7 @@ def command(program, *args):
         return ""
 
 
+
 def github():
     login = command(GH, "api", "user", "--jq", ".login")
     if not re.fullmatch(r"[a-zA-Z0-9-]{1,39}", login):
@@ -66,6 +86,7 @@ def github():
     except (ValueError, AttributeError):
         pass
     return {"login": login, "repo": None, "permission": None}
+
 
 
 def ollama():
@@ -90,6 +111,76 @@ def ollama():
     return {"online": False, "models": []}
 
 
+
+def monitor_status():
+    """Report startup task and managed model state without exposing process data."""
+    result = {"task": "unknown", "running": False, "model": None, "gateway": "unknown",
+              "coderBridge": False, "coderReady": False, "coderFreeMB": None,
+              "source": "Windows task scheduler + Ollama loopback"}
+    try:
+        raw = subprocess.check_output(
+            ["schtasks.exe", "/Query", "/TN", "HermesOrcaVRAM", "/FO", "CSV", "/NH"],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        row = next(csv.reader([raw.decode("utf-8-sig", "replace")]))
+        if len(row) >= 3:
+            result["task"] = "ready" if row[2].strip().casefold() in {"ready", "pronto"} else (
+                "running" if row[2].strip().casefold() in {"running", "em execução"} else "unknown")
+    except (OSError, subprocess.SubprocessError, ValueError, StopIteration):
+        pass
+    try:
+        processes = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "@(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | "
+             "Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'hermes-vram\\.ps1' }).Count"],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).decode("ascii", "ignore").strip()
+        result["running"] = processes == "1"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    result["task"] = "running" if result["running"] else result["task"]
+    try:
+        cli = Path(os.environ.get("LOCALAPPDATA", "")) / "hermes/bin/hermes.exe"
+        check = subprocess.run([str(cli), "gateway", "status"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result["gateway"] = "running" if check.returncode == 0 and b"Gateway is running" in check.stdout else "stopped"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    conn = http.client.HTTPConnection(HOST, 11434, timeout=2)
+    try:
+        conn.request("GET", "/api/ps")
+        response = conn.getresponse()
+        if response.status == 200:
+            models = json.loads(response.read(1024 * 1024)).get("models", [])
+            names = {m.get("name") for m in models if isinstance(m, dict)}
+            result["model"] = next((name for name in (
+                "qwen3.5:9b-hermes-fast", "qwen2.5-coder:14b", "gemma4:12b-worker-local",
+                "qwen3.5:4b-worker-local") if name in names), None)
+            try:
+                memory = gpu()
+                if memory:
+                    result["coderFreeMB"] = max(0, memory["totalMB"] - memory["usedMB"])
+                    result["coderReady"] = ("qwen2.5-coder:14b" in names or result["coderFreeMB"] >= 11100)
+            except (OSError, ValueError, TypeError):
+                pass
+            installed = (Path(os.environ.get("LOCALAPPDATA", "")) /
+                         "hermes/skills/devops/orca-gestor/scripts/programador.py")
+            gateway_source = (Path(os.environ.get("LOCALAPPDATA", "")) /
+                             "hermes/hermes-agent/gateway/run_turn_runner.py")
+            try:
+                route_applied = gateway_source.is_file() and "Orca: the 32K Coder is a worker" in gateway_source.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                route_applied = False
+            result["coderBridge"] = installed.is_file() and route_applied
+    except (OSError, http.client.HTTPException, ValueError, TypeError):
+        pass
+    finally:
+        conn.close()
+    return result
+
+
+
 def gpu():
     output = command(NVIDIA, "--query-gpu=memory.used,memory.total,name",
                      "--format=csv,noheader,nounits")
@@ -102,6 +193,7 @@ def gpu():
     except (IndexError, ValueError):
         pass
     return None
+
 
 
 def orca():
@@ -124,6 +216,7 @@ def orca():
         return {"online": False, "agents": []}
 
 
+
 def hermes():
     output = command(TASKLIST, "/FI", "IMAGENAME eq hermes.exe", "/FO", "CSV", "/NH")
     return {"online": '"hermes.exe"' in output.lower()}
@@ -142,7 +235,7 @@ class Snapshot:
                 self.cache.pop("github", None)
             self.last_flow = flow.get("state")
             pending = {}
-            for probe, ttl in [(github, 60), (ollama, 2), (gpu, 2), (orca, 5), (hermes, 5)]:
+            for probe, ttl in [(github, 60), (ollama, 2), (gpu, 2), (orca, 5), (hermes, 5), (monitor_status, 5)]:
                 key = probe.__name__
                 if self.cache.get(key, (0,))[0] <= monotonic():
                     pending[key] = (WORKERS.submit(probe), ttl)
@@ -153,7 +246,8 @@ class Snapshot:
                     "loginFlow": get_login_status()}
 
 
-SNAPSHOT = Snapshot()
+SNAPSHOT = Snapshot
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -181,6 +275,19 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, payload, status=200):
         self.respond(json.dumps(payload).encode(), "application/json; charset=utf-8", status)
 
+    def send_fabrica(self):
+        """Read-only factory snapshot; the project is resolved server-side from a known name."""
+        query = urllib.parse.parse_qs(self.path.partition("?")[2])
+        name = (query.get("project") or [ROOT.name])[0]
+        try:
+            folder = controle.projects().get(name)
+            if not folder:
+                return self.send_json({"error": "Projeto inválido."}, 400)
+            project_id = str(uuid.uuid5(uuid.NAMESPACE_URL, str(folder.resolve()).casefold()))
+            self.send_json(fabrica_status.snapshot(contract_runtime.store(controle.BOOK), project_id))
+        except Exception:
+            self.send_json({"error": "Fábrica indisponível."}, 503)
+
     def local_request(self, post=False):
         origins = self.headers.get_all("Origin", [])
         return (self.headers.get_all("Host") == [ADDRESS]
@@ -196,8 +303,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "forbidden"}, 403)
         elif self.path in ("/", "/dashboard.html"):
             self.respond((ROOT / "dashboard.html").read_bytes(), "text/html; charset=utf-8", 200)
+        elif self.path == "/api/health":
+            self.send_json(saude.snapshot())
         elif self.path == "/api/status":
             self.send_json(SNAPSHOT.read())
+        elif self.path.split("?", 1)[0] == "/api/fabrica":
+            self.send_fabrica()
         else:
             self.send_json({"error": "not_found"}, 404)
 
@@ -227,6 +338,9 @@ class Handler(BaseHTTPRequestHandler):
                 if req.get("action") == "overview":
                     return self.send_json(controle.overview())
                 return self.send_json(controle.control(req))
+            except ContractError as exc:
+                # Engine refusals are fixed technical texts; agents need them to decide (retry, repair, escalate).
+                return self.send_json({"error":"motor: "+str(exc)[:300]},400)
             except ValueError as exc:
                 msg=str(exc) if type(exc) is ValueError and str(exc).startswith(("Projeto ", "Arquivo ", "Conteúdo ", "Mensagem ", "Aguarde ", "Imagem ", "Perfil ", "Altere ", "Configuração ", "Outra imagem", "Já há ", "Comando local", "Operação ", "Ollama ")) else "Dados inválidos."
                 return self.send_json({"error":msg},400)
@@ -262,7 +376,7 @@ if __name__ == "__main__":
         webbrowser.open(ORIGIN + "/")
         sys.exit(0)
     try:
-        with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+        with ExclusiveHTTPServer((HOST, PORT), Handler) as server:
             metricas = controle.metricas
             metricas._cpu()
             print(f"Painel em {ORIGIN}/  |  Ctrl+C encerra o servidor.", flush=True)
