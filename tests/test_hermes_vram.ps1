@@ -77,4 +77,19 @@ $script:cases++
 # Reset after success: the delay returns to the base value.
 if ((Get-HermesRetryDelay -Failures 0) -ge (Get-HermesRetryDelay -Failures 4)) { throw 'Reset must restore base delay' }
 $script:cases++
+# Keepalive: disabled or missing task belongs to the Orca guardian and never throws.
+foreach ($c in @(@($null,'skip'),@('Disabled','skip'),@('Running','running'),@('Ready','start'))) {
+    if ((Get-HermesKeepAliveStep $c[0]) -ne $c[1]) { throw "KeepAlive step for $($c[0])" }
+    $script:cases++
+}
+function Get-ScheduledTask { [pscustomobject]@{ State='Disabled' } }
+function Start-ScheduledTask { throw 'must not start a disabled task' }
+function Stop-ScheduledTask { throw 'must not stop a disabled task' }
+Start-HermesKeepAlive; Stop-HermesKeepAlive
+function Get-ScheduledTask { $null }
+Start-HermesKeepAlive; Stop-HermesKeepAlive
+function Get-ScheduledTask { [pscustomobject]@{ State='Ready' } }
+function Start-ScheduledTask { throw 'Access denied' }
+Start-HermesKeepAlive
+$script:cases+=3
 Write-Output "$cases policy checks passed"

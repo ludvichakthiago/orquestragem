@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../scripts/orca_ciclo.ps1')
 $t0 = [datetime]'2026-12-23T10:00:00'
 $script:n = 0
-function Assert-Acao($esperada, $aberto, $desde, $agora, $pids, $motor) {
-    $r = Get-CicloAcao -OrcaAberto $aberto -FechadoDesde $desde -Agora $agora -DebounceSegundos 20 -Pids $pids -TarefaMotorRodando $motor
+function Assert-Acao($esperada, $aberto, $desde, $agora, $pids, $motor, $ativo = $false) {
+    $r = Get-CicloAcao -OrcaAberto $aberto -FechadoDesde $desde -Agora $agora -DebounceSegundos 20 -Pids $pids -TarefaMotorRodando $motor -Ativo $ativo
     if ($r.acao -ne $esperada) { throw "Esperado $esperada, veio $($r.acao) ($($r.motivo))" }
     $script:n++
 }
@@ -15,6 +15,9 @@ Assert-Acao 'AguardarDebounce' $false $t0 $t0.AddSeconds(19) @(10) $false
 Assert-Acao 'Parar' $false $t0 $t0.AddSeconds(20) @(10) $false
 Assert-Acao 'AdiarTarefaMotor' $false $t0 $t0.AddSeconds(60) @(10) $true
 Assert-Acao 'AguardarDebounce' $false $t0 $t0.AddSeconds(5) @(10) $true
+# Ciclo ativo sem PIDs proprios (painel reaproveitado): nao sobe de novo e para ao fechar.
+Assert-Acao 'Nada' $true $null $t0 @() $false $true
+Assert-Acao 'Parar' $false $t0 $t0.AddSeconds(20) @() $false $true
 
 # Debounce: reabrir o Orca zera o instante de fechamento.
 $d = Get-FechadoDesde -OrcaAberto $false -FechadoDesdeAtual $null -Agora $t0
@@ -48,8 +51,77 @@ $script:n += 3
 $dir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-dry-" + [guid]::NewGuid().ToString('N'))
 try {
     $out = & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot '../scripts/orca_ciclo.ps1') -Stop -DryRun -EstadoDir $dir | Out-String
-    if ($out -notmatch 'DryRun' -or $out -notmatch 'wsl.exe -t') { throw "DryRun inesperado: $out" }
+    if ($out -notmatch 'DryRun' -or $out -notmatch 'keepalive' -or $out -notmatch 'wsl.exe -t') { throw "DryRun inesperado: $out" }
     if (Test-Path $dir) { throw 'DryRun criou estado' }
 } finally { Remove-Item -LiteralPath $dir -Recurse -ErrorAction SilentlyContinue }
 $script:n++
+
+# Decisao de reinicio pura.
+if ((Get-ReinicioDecisao -Saudavel $true -UltimaTentativa $null -Agora $t0).reiniciar) { throw 'Saudavel nao reinicia' }
+if (-not (Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $null -Agora $t0).reiniciar) { throw 'Ausente reinicia' }
+if ((Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $t0 -Agora $t0.AddSeconds(30) -BackoffSegundos 45).reiniciar) { throw 'Backoff' }
+if (-not (Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $t0 -Agora $t0.AddSeconds(45) -BackoffSegundos 45).reiniciar) { throw 'Pos backoff' }
+if ((Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $null -Agora $t0 -Tentativas 10 -MaxTentativas 10).reiniciar) { throw 'Limite' }
+$script:n += 5
+$wslTxt = "  NAME            STATE           VERSION`r`n* Ubuntu-24.04    Stopped         2`r`n  Outra    Running 2"
+if (-not (Test-DistroParadaTexto $wslTxt 'Ubuntu-24.04')) { throw 'Distro parada' }
+if (Test-DistroParadaTexto $wslTxt 'Outra') { throw 'Distro rodando' }
+if (Test-DistroParadaTexto $wslTxt 'Inexistente') { throw 'Distro inexistente' }
+$script:n += 3
+
+# Keepalive: deteccao por linha de comando e contagem so das raizes.
+$ka = '"C:\WINDOWS\system32\wsl.exe" -d Ubuntu-24.04 -u root -- sleep infinity'
+if (-not (Test-KeepAliveLinha $ka 'Ubuntu-24.04')) { throw 'Keepalive nao detectado' }
+if (Test-KeepAliveLinha '"C:\WINDOWS\system32\wsl.exe" -d Ubuntu-24.04 -- sleep 5400' 'Ubuntu-24.04') { throw 'sleep de outro agente nao e keepalive' }
+if (Test-KeepAliveLinha $ka 'Outra') { throw 'Distro errada' }
+if ((Get-KeepAliveArgs 'Ubuntu-24.04') -join ' ' -ne '-d Ubuntu-24.04 -u root -- sleep infinity') { throw 'Args do keepalive' }
+$procs = @(@{ ProcessId = 1; ParentProcessId = 9; CommandLine = $ka }, @{ ProcessId = 2; ParentProcessId = 1; CommandLine = $ka }, @{ ProcessId = 3; ParentProcessId = 9; CommandLine = 'wsl.exe -l -v' })
+$r = @(Select-KeepAliveRaizes $procs 'Ubuntu-24.04')
+if ($r.Count -ne 1 -or $r[0].ProcessId -ne 1) { throw "Raizes do keepalive: $($r.Count)" }
+if (@(Select-KeepAliveRaizes @() 'Ubuntu-24.04').Count -ne 0) { throw 'Sem keepalive' }
+$script:n += 6
+
+# Invoke-CicloSaude com mocks: sem processos reais, estado em pasta temporaria.
+$EstadoDir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-saude-" + [guid]::NewGuid().ToString('N'))
+$script:mon = $true; $script:pai = $true; $script:wslParado = $false; $script:subidos = @()
+function Test-MonitorVivo { $script:mon }
+function Test-PainelVivo { $script:pai }
+function Test-WslParado { $script:wslParado }
+function Start-Monitor { $script:subidos += 'monitor'; @{ nome = 'powershell'; pid = 999001; inicio = 'x'; papel = 'monitor' } }
+function Start-Painel { $script:subidos += 'painel'; @{ nome = 'python'; pid = 999002; inicio = 'x'; papel = 'painel' } }
+function Start-Wsl { $script:subidos += 'wsl' }
+$script:ka = $true
+function Test-KeepAliveVivo { $script:ka }
+function Start-KeepAlive { $script:subidos += 'keepalive'; @{ nome = 'wsl'; pid = 999003; inicio = 'x'; papel = 'keepalive' } }
+try {
+    $script:Saude = @{}
+    # Tudo saudavel: nada reiniciado.
+    Invoke-CicloSaude -Agora $t0 | Out-Null
+    if ($script:subidos.Count -ne 0) { throw "Saudavel reiniciado: $($script:subidos -join ',')" }
+    if (Test-Path $EstadoDir) { throw 'Saudavel gravou estado' }
+    # Monitor morto: reiniciado uma vez e PID registrado em ciclo.json.
+    $script:mon = $false
+    Invoke-CicloSaude -Agora $t0 | Out-Null
+    if (($script:subidos -join ',') -ne 'monitor') { throw "Esperado monitor, veio $($script:subidos -join ',')" }
+    $j = Get-Content -LiteralPath (Join-Path $EstadoDir 'ciclo.json') -Raw | ConvertFrom-Json
+    if (-not $j.ativo -or @($j.processos | Where-Object { $_.pid -eq 999001 }).Count -ne 1) { throw 'PID do monitor nao registrado' }
+    # Backoff: continua morto 10 s depois, nao reinicia; apos 45 s reinicia.
+    Invoke-CicloSaude -Agora $t0.AddSeconds(10) | Out-Null
+    if ($script:subidos.Count -ne 1) { throw 'Backoff desrespeitado' }
+    Invoke-CicloSaude -Agora $t0.AddSeconds(46) | Out-Null
+    if ($script:subidos.Count -ne 2) { throw 'Nao reiniciou apos backoff' }
+    # WSL rodando nao e tocado; parado e iniciado.
+    $script:mon = $true; $script:subidos = @(); $script:wslParado = $true
+    Invoke-CicloSaude -Agora $t0.AddSeconds(200) | Out-Null
+    if (($script:subidos -join ',') -ne 'wsl') { throw "Esperado wsl, veio $($script:subidos -join ',')" }
+    # Keepalive ausente: reiniciado e registrado em ciclo.json.
+    $script:wslParado = $false; $script:ka = $false; $script:subidos = @()
+    Invoke-CicloSaude -Agora $t0.AddSeconds(300) | Out-Null
+    if (($script:subidos -join ',') -ne 'keepalive') { throw "Esperado keepalive, veio $($script:subidos -join ',')" }
+    $j = Get-Content -LiteralPath (Join-Path $EstadoDir 'ciclo.json') -Raw | ConvertFrom-Json
+    if (@($j.processos | Where-Object { $_.papel -eq 'keepalive' }).Count -ne 1) { throw 'Keepalive nao registrado' }
+    Invoke-CicloSaude -Agora $t0.AddSeconds(310) | Out-Null
+    if ($script:subidos.Count -ne 1) { throw 'Backoff do keepalive' }
+} finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
+$script:n += 9
 "OK: $script:n verificacoes"

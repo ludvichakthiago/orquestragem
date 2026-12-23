@@ -66,6 +66,24 @@ function Get-HermesRetryDelay {
     [int][Math]::Min([double]$BaseSeconds*[Math]::Pow(2,$exponent), [double]$MaxSeconds)
 }
 # Allow tests to import the policy without starting a monitor, WSL or Ollama.
+# Missing or disabled task means the Orca guardian owns the keepalive: never throw.
+function Get-HermesKeepAliveStep($State) {
+    if (!$State -or $State -eq 'Disabled') { return 'skip' }
+    if ($State -eq 'Running') { return 'running' }
+    return 'start'
+}
+function Start-HermesKeepAlive {
+    $task=Get-ScheduledTask -TaskName $keepTask -ErrorAction SilentlyContinue
+    if ((Get-HermesKeepAliveStep $(if ($task) { [string]$task.State })) -eq 'start') {
+        try { Start-ScheduledTask -TaskName $keepTask -ErrorAction Stop } catch {}
+    }
+}
+function Stop-HermesKeepAlive {
+    $task=Get-ScheduledTask -TaskName $keepTask -ErrorAction SilentlyContinue
+    if ((Get-HermesKeepAliveStep $(if ($task) { [string]$task.State })) -eq 'running') {
+        try { Stop-ScheduledTask -TaskName $keepTask -ErrorAction Stop } catch {}
+    }
+}
 if ($MyInvocation.InvocationName -eq '.' -or $MyInvocation.ScriptName) { return }
 
 $ErrorActionPreference='Stop'
@@ -197,11 +215,6 @@ function Stop-LocalDashboard {
     }
     $script:dashboardPid=$null
 }
-function Stop-HermesKeepAlive {
-    if ((Get-ScheduledTask -TaskName $keepTask).State -eq 'Running') {
-        Stop-ScheduledTask -TaskName $keepTask
-    }
-}
 function Stop-LocalOllama {
     $wsl=Join-Path $env:WINDIR 'System32\wsl.exe'
     if (Test-Path -LiteralPath $wsl) {
@@ -213,7 +226,7 @@ function Stop-HermesGateway {
     $cli=Join-Path $env:LOCALAPPDATA 'hermes/bin/hermes.exe'
     if (Test-Path -LiteralPath $cli) {
         # No --yes: the CLI refuses to interrupt active turns without consent.
-        $null=& $cli gateway stop 2>$null
+        try { $null=& $cli gateway stop 2>$null } catch {}
     }
 }
 function Get-LoadedModels {
@@ -264,9 +277,7 @@ while ($true) {
         if (($now -lt $nextPoll -and !($warm -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'coder-finished.stamp')))) -or ($state -eq 'closed' -and !$owned)) { continue }
         if ($warm) {
             $owned=$true
-            if ((Get-ScheduledTask -TaskName $keepTask).State -ne 'Running') {
-                Start-ScheduledTask -TaskName $keepTask
-            }
+            Start-HermesKeepAlive
         }
         $loaded=@(Get-LoadedModels)
         # Consume completion only after Ollama confirms the reviewer is resident.
@@ -338,7 +349,15 @@ while ($true) {
         }
         $nextPoll=$now
     } catch {
-        if ($state -eq 'closed') { Stop-HermesKeepAlive; Stop-LocalDashboard; Stop-HermesGateway; $owned=$false }
+        # Cleanup is best-effort: at boot WSL/Ollama/Hermes may not be ready, and a
+        # throw here under ErrorActionPreference=Stop would end the monitor (exit 1)
+        # instead of falling through to the retry backoff below.
+        if ($state -eq 'closed') {
+            try { Stop-HermesKeepAlive } catch {}
+            try { Stop-LocalDashboard } catch {}
+            try { Stop-HermesGateway } catch {}
+            $owned=$false
+        }
         $failures++
         $nextPoll=(Get-Date).AddSeconds((Get-HermesRetryDelay -Failures $failures))
     } finally {
