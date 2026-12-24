@@ -6,7 +6,8 @@ argumento, e nunca sao impressos.
 
 Fluxo do gestor: create -> plan -> admit -> dispatch. O dispatch roteia pelo papel, abre o Attempt e
 o worktree e entrega ao executor (local: Ollama + diff + commit + confirm/report/snapshot/check;
-externo: brief + outbox, o executor faz report/snapshot/check; --executor claude: claude -p headless no
+externo: brief + outbox, o executor faz report/snapshot/check, ou, com entrega por bundle, devolve o bundle
+e chama deliver; --executor claude: claude -p headless no
 worktree e o motor commita e faz report/snapshot/check). O dispatch volta em ate --wait s (padrao 240) com
 decision=running e o motor segue sozinho; status --task ID diz fase, entrega, gate e tentativas usadas/max.
 Depois: review (outro agente) ->
@@ -187,6 +188,8 @@ def build(args):
         return dict(base, action='attempt_report', attempt_id=args.attempt)
     if cmd == 'snapshot':
         return dict(base, action='gate_snapshot', attempt_id=args.attempt)
+    if cmd == 'deliver':
+        return dict(base, action='attempt_deliver', attempt_id=args.attempt)
     if cmd == 'check':
         body = dict(base, action='gate_check', attempt_id=args.attempt, profile=args.profile,
                     criterion_ids=csv_list(args.criteria))
@@ -300,6 +303,9 @@ def parser():
     rp.add_argument('--attempt', required=True)
     s = sub.add_parser('snapshot', help='registra o entregavel commitado do worktree')
     s.add_argument('--attempt', required=True)
+    dv = sub.add_parser('deliver', help='entrega por bundle (ORQUESTRAGEM_DELIVERY=bundle): o motor importa '
+                                        '<saida>/<attempt>.bundle, confere e faz report/snapshot/check')
+    dv.add_argument('--attempt', required=True)
     k = sub.add_parser('check', help='roda um perfil de teste/build configurado pelo dono')
     k.add_argument('--attempt', required=True); k.add_argument('--profile', required=True)
     k.add_argument('--criteria', default='')
@@ -366,6 +372,8 @@ def main(argv=None):
     # dispatch com 'wait' volta em no maximo wait s (o motor segue sozinho); --block espera o fim
     if args.cmd == 'dispatch':
         result = call(body, timeout=2400 if 'wait' not in body else body['wait'] + 60)
+    elif args.cmd == 'deliver':  # importa o bundle e roda o check do dono: pode levar a suite inteira
+        result = call(body, timeout=2400)
     else:
         result = call(body)
     print(json.dumps(result, ensure_ascii=False))

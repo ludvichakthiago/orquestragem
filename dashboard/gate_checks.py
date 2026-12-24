@@ -23,9 +23,10 @@ from uuid import UUID, uuid5
 try:
     from .contracts import ContractError, same_actor
     from .contract_store import atomic_operation
-    from . import worktrees, gate_signing, roles
+    from . import worktrees, gate_signing, roles, check_queue
 except ImportError:
     import roles
+    import check_queue
     from contracts import ContractError, same_actor
     from contract_store import atomic_operation
     import worktrees
@@ -151,7 +152,7 @@ def get_output_text(store, artifact_id, conn=None):
 
 
 def _git_bytes(path, *args):
-    done = subprocess.run(['git', *args], cwd=str(path), capture_output=True, timeout=120)
+    done = subprocess.run(worktrees.git_argv(*args), cwd=str(path), capture_output=True, timeout=120)
     if done.returncode != 0:
         raise ContractError('git ' + args[0] + ' failed: ' + done.stderr.decode('utf-8', 'replace').strip()[:300])
     return done.stdout
@@ -343,16 +344,32 @@ def _runner_args(spec, jobs=1, timeout=None):
     return args
 
 
+MARKER_KEYS = ('ran', 'failures', 'errors', 'skipped', 'expected_failures', 'unexpected_successes')
+MARKER_ABSENT = 'marcador do runner ausente (processo saiu antes do fim: os._exit/sys.exit/sinal?)'
+
+
 def _read_marker(path, nonce):
     """Resultado do runner do dono, ou (None, motivo) se o arquivo faltar, nao bater o nonce ou vier torto."""
     try:
         with open(path, 'rb') as f:
-            data = json.loads(f.read(1 << 16).decode('utf-8'))  # o marcador traz a lista limitada de problemas
+            raw = f.read(1 << 16)  # o marcador traz a lista limitada de problemas
     except FileNotFoundError:
-        return None, 'marcador do runner ausente (processo saiu antes do fim: os._exit/sys.exit/sinal?)'
-    except (OSError, ValueError):
+        return None, MARKER_ABSENT
+    except OSError:
         return None, 'marcador do runner ilegivel'
-    keys = ('ran', 'failures', 'errors', 'skipped', 'expected_failures', 'unexpected_successes')
+    return _parse_marker(raw, nonce)
+
+
+def _parse_marker(raw, nonce):
+    """Contagens do marcador (bytes ou texto) conferido contra o nonce da rodada; (None, motivo) se nao.
+    O check remoto (check_queue) usa esta mesma conferencia no motor, com o nonce do job."""
+    if raw is None:
+        return None, MARKER_ABSENT
+    try:
+        data = json.loads(raw.decode('utf-8') if isinstance(raw, bytes) else raw)
+    except (ValueError, UnicodeDecodeError, TypeError):
+        return None, 'marcador do runner ilegivel'
+    keys = MARKER_KEYS
     if type(data) is not dict or type(data.get('nonce')) is not str \
             or not hmac.compare_digest(data['nonce'], nonce):
         return None, 'marcador do runner com nonce errado'
@@ -364,8 +381,32 @@ def _read_marker(path, nonce):
     return counts, ''
 
 
-def run_owned_tests(python, spec, cwd, timeout, jobs=1):
-    """Roda unittest pelo runner do dono. (codigo, texto, ms, contagem ou None, motivo)."""
+def remote():
+    """ORQUESTRAGEM_CHECK_RUNNER=remote: a suite roda na conta orq-teste (scripts/check_runner.py) pela
+    fila de check_queue. Desligada (padrao), tudo roda aqui como sempre."""
+    return os.environ.get('ORQUESTRAGEM_CHECK_RUNNER') == 'remote'
+
+
+def _run_plain(store, attempt_id, command, real, cwd, timeout):
+    """Comando comum do perfil: (codigo, texto, ms). Remoto: o job leva o argv do perfil (o runner
+    resolve o executavel na propria conta); a redacao continua aqui."""
+    if remote():
+        code, text, duration = check_queue.run_plain(store, attempt_id, command, cwd, timeout)
+        return code, redact(text), duration
+    return _execute(real, str(cwd), timeout)
+
+
+def run_owned_tests(python, spec, cwd, timeout, jobs=1, *, store=None, attempt_id=None, argv=None):
+    """Roda unittest pelo runner do dono. (codigo, texto, ms, contagem ou None, motivo).
+
+    Remoto: enfileira o job (argv do perfil, cwd, timeout, jobs, nonce) e espera o resultado; o
+    marcador devolvido e conferido aqui contra o nonce do job."""
+    if remote():
+        if store is None or attempt_id is None:
+            raise ContractError('remote check runner needs the store and the attempt')
+        code, text, duration, counts, why = check_queue.run_owned(
+            store, attempt_id, list(argv or [python]), spec, cwd, timeout, jobs)
+        return code, redact(text), duration, counts, why
     scratch = Path(tempfile.mkdtemp(prefix='orq-dono-'))
     try:
         try:
@@ -437,6 +478,8 @@ def run_check(store, attempt_id, argv, cwd, *, kind, criterion_ids, timeout=300,
         raise ContractError('jobs must be an integer from 1 to %d' % MAX_JOBS)
     command, real = _clean_argv(argv, allow_inline)
     spec = unittest_spec(command)  # unittest: resultado pelo runner do dono, nunca pelo texto
+    if conn is not None and remote():  # a espera do job remoto nao pode segurar a transacao do chamador
+        raise ContractError('remote check runner cannot run inside a caller transaction')
     if not isinstance(cwd, (str, Path)) or not Path(cwd).is_dir():
         raise ContractError('cwd must be an existing directory')
     with (nullcontext(conn) if conn is not None else store.transaction()) as read:
@@ -444,10 +487,11 @@ def run_check(store, attempt_id, argv, cwd, *, kind, criterion_ids, timeout=300,
         deliverable = current_deliverable(store, attempt_id, read)
     _bound(cwd, deliverable)
     if spec is None:
-        code, text, duration = _execute(real, str(cwd), timeout)
+        code, text, duration = _run_plain(store, attempt_id, command, real, cwd, timeout)
         ok = code == 0
     else:
-        code, text, duration, counts, why = run_owned_tests(real[0], spec, cwd, timeout, jobs)
+        code, text, duration, counts, why = run_owned_tests(real[0], spec, cwd, timeout, jobs, store=store,
+                                                            attempt_id=attempt_id, argv=command)
         ok, line = owned_verdict(code, counts, why)
         text = redact(text + ('\n' if text else '') + line)
     if worktrees.head(cwd) != deliverable['commit'] or _tracked_changes(cwd):
@@ -546,13 +590,13 @@ def check_artifacts(store, attempt_id, cwd, paths, *, criterion_ids, profile_arg
     lines, ok, start = [], True, time.monotonic()
     present = []
     for rel in paths:
-        kind = subprocess.run(['git', 'cat-file', '-t', '%s:%s' % (commit, rel)], cwd=str(cwd),
+        kind = subprocess.run(worktrees.git_argv('cat-file', '-t', '%s:%s' % (commit, rel)), cwd=str(cwd),
                               capture_output=True, text=True, timeout=120)
         if kind.returncode != 0 or kind.stdout.strip() != 'blob':
             ok = False
             lines.append('FALTA: %s nao existe no commit entregue %s' % (rel, commit[:12]))
             continue
-        new = base and subprocess.run(['git', 'cat-file', '-e', '%s:%s' % (base, rel)], cwd=str(cwd),
+        new = base and subprocess.run(worktrees.git_argv('cat-file', '-e', '%s:%s' % (base, rel)), cwd=str(cwd),
                                       capture_output=True, timeout=120).returncode != 0
         lines.append('OK: %s presente no commit entregue (%s)' % (rel, 'novo' if new else 'ja existia na base'))
         present.append(rel)
@@ -563,11 +607,12 @@ def check_artifacts(store, attempt_id, cwd, paths, *, criterion_ids, profile_arg
         spec = unittest_spec(command)
         if spec is None:
             # pytest: a contagem ainda vem do texto (limite documentado; o revisor confere o teste)
-            code, text, _ = _execute(real, str(cwd), timeout)
+            code, text, _ = _run_plain(store, attempt_id, command, real, cwd, timeout)
             ran = tests_ran(text)
             good, line = code == 0 and bool(ran), '[pytest: contagem pelo texto da saida]'
         else:
-            code, text, _, counts, why = run_owned_tests(real[0], spec, cwd, timeout)
+            code, text, _, counts, why = run_owned_tests(real[0], spec, cwd, timeout, store=store,
+                                                         attempt_id=attempt_id, argv=command)
             good, line = owned_verdict(code, counts, why)
             ran = counts['ran'] if counts else None
         ok = ok and good

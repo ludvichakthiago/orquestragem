@@ -16,8 +16,17 @@ except ImportError:
     from contracts import ContractError
 
 
+# Todo git do motor: sem hooks do repositorio nem fsmonitor (um executor poderia plantar .git/hooks ou
+# core.fsmonitor num worktree e o motor rodaria esse codigo na conta do dono).
+GIT_SAFE = ('-c', 'core.hooksPath=NUL', '-c', 'core.fsmonitor=false')
+
+
+def git_argv(*args):
+    return ['git', *GIT_SAFE, *args]
+
+
 def _git(cwd, *args, ok=(0,)):
-    done = subprocess.run(['git', *args], cwd=str(cwd), capture_output=True, text=True,
+    done = subprocess.run(git_argv(*args), cwd=str(cwd), capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=120)
     if done.returncode not in ok:
         raise ContractError('git ' + args[0] + ' failed: ' + done.stderr.strip()[:300])
@@ -66,7 +75,6 @@ class DependencyConflict(ContractError):
 
 
 BASE_REFS = 'refs/fabrica/base/'
-NO_HOOKS = ('-c', 'core.hooksPath=NUL')
 
 
 def _sha(repo, ref):
@@ -102,7 +110,7 @@ def dependency_base(repo, commits, *, label):
     for sha in pending:
         if _is_ancestor(repo, sha, current):
             continue
-        done = _git(repo, *NO_HOOKS, 'merge-tree', '--write-tree', '--name-only', '--no-messages',
+        done = _git(repo, 'merge-tree', '--write-tree', '--name-only', '--no-messages',
                     current, sha, ok=(0, 1))
         lines = done.stdout.splitlines()
         if done.returncode == 1:
@@ -112,8 +120,8 @@ def dependency_base(repo, commits, *, label):
         env = dict(os.environ, GIT_AUTHOR_NAME='fabrica', GIT_AUTHOR_EMAIL='fabrica@fabrica.local',
                    GIT_COMMITTER_NAME='fabrica', GIT_COMMITTER_EMAIL='fabrica@fabrica.local',
                    GIT_AUTHOR_DATE='%d +0000' % stamp, GIT_COMMITTER_DATE='%d +0000' % stamp)
-        made = subprocess.run(['git', *NO_HOOKS, 'commit-tree', lines[0].strip(), '-p', current, '-p', sha,
-                               '-m', 'fabrica: integra entrega de dependencia %s' % sha[:12]],
+        made = subprocess.run(git_argv('commit-tree', lines[0].strip(), '-p', current, '-p', sha,
+                               '-m', 'fabrica: integra entrega de dependencia %s' % sha[:12]),
                               cwd=str(repo), capture_output=True, text=True, encoding='utf-8',
                               errors='replace', timeout=120, env=env)
         if made.returncode != 0:
@@ -122,7 +130,7 @@ def dependency_base(repo, commits, *, label):
         merged.append(sha)
     digest = hashlib.sha256(' '.join([head] + pending).encode()).hexdigest()[:12]
     ref = BASE_REFS + label + '-' + digest
-    _git(repo, *NO_HOOKS, 'update-ref', ref, current)
+    _git(repo, 'update-ref', ref, current)
     return {'base_commit': current, 'head': head, 'ref': ref, 'merged': merged}
 
 

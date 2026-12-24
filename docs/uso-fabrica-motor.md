@@ -28,6 +28,7 @@ Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
 | `confirm` | confirma o despacho com as referencias do provedor |
 | `report` | marca o Attempt como reportado; nao conclui nada |
 | `snapshot` | registra o entregavel commitado do worktree |
+| `deliver` | entrega por bundle (`ORQUESTRAGEM_DELIVERY=bundle`, desligada por padrao): o executor externo devolve `<saida>/<attempt>.bundle` e o motor importa, confere (um ref, descendencia da base, caminhos aprovados), faz ff-only e segue report, snapshot e check; ver `docs/isolamento-agentes.md` |
 | `check` | roda um perfil de teste definido pelo dono; com criterio `artifact` ou `--require-path` confere os arquivos no commit e roda cada arquivo de teste sozinho (falha se faltar ou se 0 testes rodarem) ANTES da suite: se esse check reprovar a suite nao roda (`result` `skipped`, `overall` `fail`), o gate decide `repair` e o reparo recebe a saida do teste; perfis unittest rodam pelo runner do dono (`dashboard/runner_testes_dono.py`), que conta os testes pelo TestResult e grava um marcador com nonce fora do worktree; pytest ainda conta pelo texto |
 | `review` | revisao independente, feita por outro agente registrado |
 | `gate-eval` | veredito do gate, somente leitura |

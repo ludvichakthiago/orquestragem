@@ -43,6 +43,7 @@ import learning
 import medicao
 import capacity
 import regression
+import check_queue  # C6: fila do check em outra conta (ORQUESTRAGEM_CHECK_RUNNER=remote)
 import auto_dispatch  # dependente liberada pela aprovacao do dono vai sozinha
 import dispatcher  # roadmap 1: o motor despacha tarefas admitidas (dashboard/dispatcher.py)
 from contracts import ContractError, actor_key
@@ -1112,10 +1113,13 @@ AGENT_OPS={
                         'rule_propose','attempt_open','attempt_replace','worktree_create','worktree_base',
                         'capacity_check','metrics_summary','budget_status','resource_usage'}),
     'executor':frozenset({'attempt_confirm','attempt_report','gate_snapshot','gate_check','metrics_record',
-                          'resource_reserve','resource_release','resource_charge','resource_usage'}),
+                          'resource_reserve','resource_release','resource_charge','resource_usage',
+                          'attempt_deliver'}),  # C5: entrega por bundle do proprio Attempt
     'reviewer':frozenset({'gate_review'}),
-    'checker':frozenset(),  # C6: no check_claim/check_result operation exists in the panel yet
+    'checker':frozenset({'check_claim','check_result'}),  # C6: fila do check remoto (dashboard/check_queue.py)
 }
+# Only the remote agent API serves these, with the authenticated checker; control() never exposes them.
+CHECKER_OPS=frozenset({'check_claim','check_result'})
 # Executor operations bound to one Attempt: only the agent named as its executor may call them.
 EXECUTOR_ATTEMPT_OPS=frozenset(AGENT_OPS['executor']-{'resource_usage'})
 OWNER_ONLY=frozenset({'send','poll','mode','load','unload','diff','project','workers','reconcile','overview',
@@ -1144,6 +1148,11 @@ def agent_control(req,agent_id,token):
     if not any(op in AGENT_OPS[role] for role in held):
         raise AgentRefused('Operação não permitida para o papel do agente.')
     req={k:v for k,v in req.items() if k not in AGENT_STRIPPED}
+    if op in CHECKER_OPS:
+        if op=='check_claim':
+            return {'job':check_queue.claim(store,agent)}
+        return check_queue.result(store,agent,req.get('job_id'),req.get('claim_token'),req.get('exit_code'),
+                                  req.get('output'),req.get('duration_ms'),req.get('marker'))
     if op in EXECUTOR_ATTEMPT_OPS:
         ident=req.get('attempt_id')
         entry=store.catalog().get(ident if isinstance(ident,str) else '',{})

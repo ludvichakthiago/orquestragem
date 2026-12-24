@@ -8,6 +8,8 @@ worktree e entrega o trabalho a um adaptador de executor:
   os caminhos, roda `git apply --check`, aplica, commita e faz confirm/report/snapshot/check.
 - externo (claude e demais): escreve o brief da tarefa ao lado do worktree, confirma o despacho como
   aguardando executor externo (sessao Claude Code / Orca) e grava o evento no outbox. Nenhuma API paga.
+  Com ORQUESTRAGEM_DELIVERY=bundle (C5) o brief e um base.bundle vao para a caixa; o executor devolve um
+  bundle e chama attempt_deliver, e o motor confere, faz ff-only e segue report/snapshot/check.
 - claude CLI (`executor='claude'`, so na rota externa da familia claude): roda `claude -p` headless na
   assinatura, com cwd no worktree, so ferramentas de leitura/edicao, timeout e limite de voltas; o motor
   confere o que mudou (caminhos seguros e conjunto aprovado), gera o diff, aplica pelo mesmo apply_diff
@@ -35,8 +37,9 @@ import uuid
 
 try:
     from .contracts import ContractError
-    from . import attempt_dispatch, attempt_leases, gate_checks, resource_policy, roles, task_admission
+    from . import attempt_dispatch, attempt_leases, gate_checks, resource_policy, roles, task_admission, worktrees
 except ImportError:
+    import worktrees
     from contracts import ContractError
     import attempt_dispatch
     import gate_checks
@@ -45,7 +48,7 @@ except ImportError:
     import roles
     import task_admission
 
-OPS = ('dispatch', 'dispatch_once', 'dispatch_pending', 'gpu_release', 'dispatch_status')
+OPS = ('dispatch', 'dispatch_once', 'dispatch_pending', 'gpu_release', 'dispatch_status', 'attempt_deliver')
 GESTOR_MODEL = roles.PROFILES['gestor']['local']  # unico modelo que gpu_release descarrega
 
 OLLAMA_HOST = '127.0.0.1'  # fixo: o adaptador local nunca fala com outra maquina
@@ -222,7 +225,7 @@ def diff_paths(diff):
 def _git(cwd, *args, check=True, stdin=None):
     binary = isinstance(stdin, bytes)
     try:
-        done = subprocess.run(['git', *args], cwd=str(cwd), input=stdin, capture_output=True, timeout=GIT_TIMEOUT,
+        done = subprocess.run(worktrees.git_argv(*args), cwd=str(cwd), input=stdin, capture_output=True, timeout=GIT_TIMEOUT,
                               **({} if binary else {'text': True, 'encoding': 'utf-8', 'errors': 'replace'}))
     except subprocess.TimeoutExpired:
         raise DispatchFailure('git_timeout', 'git %s excedeu %ss' % (args[0], GIT_TIMEOUT)) from None
@@ -283,7 +286,7 @@ class CrlfRefused(ContractError):
 def crlf_files(repo, paths, ref='HEAD'):
     found = []
     for rel in paths:
-        blob = subprocess.run(['git', 'cat-file', 'blob', '%s:%s' % (ref, rel)], cwd=str(repo),
+        blob = subprocess.run(worktrees.git_argv('cat-file', 'blob', '%s:%s' % (ref, rel)), cwd=str(repo),
                               capture_output=True, timeout=GIT_TIMEOUT)
         if blob.returncode == 0 and b'\r\n' in blob.stdout:
             found.append(rel)
@@ -738,7 +741,7 @@ def _edits_to_diff(worktree, edits, notes=None, creatable=(), blocks=None):
                 raise PathRefused('edit target is not a regular file: ' + rel)
             # o texto de referencia e o blob do HEAD (o que o commit guarda), nao o checkout: com
             # core.autocrlf o worktree pode ter CRLF enquanto o blob, ja conferido, e LF
-            blob = subprocess.run(['git', 'cat-file', 'blob', 'HEAD:' + rel], cwd=str(worktree),
+            blob = subprocess.run(worktrees.git_argv('cat-file', 'blob', 'HEAD:' + rel), cwd=str(worktree),
                                   capture_output=True, timeout=GIT_TIMEOUT)
             if blob.returncode != 0:
                 raise ContractError('git cat-file failed for ' + rel)
@@ -1369,7 +1372,7 @@ def gate_feedback(store, state, attempt, worktree=None, files=True):
 
 
 def _blob_text(where, commit, path):
-    done = subprocess.run(['git', 'cat-file', 'blob', '%s:%s' % (commit, path)], cwd=str(where),
+    done = subprocess.run(worktrees.git_argv('cat-file', 'blob', '%s:%s' % (commit, path)), cwd=str(where),
                           capture_output=True, timeout=GIT_TIMEOUT)
     if done.returncode != 0 or b'\0' in done.stdout:
         return '[binario ou ilegivel]'
@@ -1814,7 +1817,10 @@ def brief_text(ctx):
 
 
 def external_adapter(ctx):
-    """Brief + Attempt despachado aguardando executor externo + evento no outbox. Sem chamada paga."""
+    """Brief + Attempt despachado aguardando executor externo + evento no outbox. Sem chamada paga.
+    Com ORQUESTRAGEM_DELIVERY=bundle o brief e o base.bundle vao para a caixa (bundle_adapter)."""
+    if bundle_delivery():
+        return bundle_adapter(ctx)
     engine, store, attempt = ctx['engine'], ctx['store'], ctx['attempt']
     brief = Path(ctx['worktree']).parent / ('a%d.brief.md' % attempt['number'])
     text = brief_text(ctx)
@@ -1833,6 +1839,271 @@ def external_adapter(ctx):
                                    'awaiting external executor')
     return {'adapter': 'external', 'decision': 'awaiting_external', 'brief': str(brief), 'effect_id': effect,
             'confirmed_revision': confirmed['revision'], 'agent': attempt['executor']['agent']}
+
+
+# ---------------------------------------------------------------- entrega por bundle (C5)
+#
+# ORQUESTRAGEM_DELIVERY=bundle: o executor externo (em outra conta, sem acesso ao worktree do motor) recebe
+# na caixa (ORQUESTRAGEM_INBOX_ROOT/<attempt>/) o brief e um base.bundle do branch do Attempt; devolve um
+# bundle so com esse branch em ORQUESTRAGEM_OUTBOX_ROOT/<attempt>.bundle e chama `fabrica.py deliver`. O
+# motor copia o bundle para o estado com limite de tamanho, confere (verify, um unico ref, descendencia
+# da base, sem merge, caminhos aprovados, sem symlink/submodulo/ignorado), traz por fetch para um ref
+# temporario, avanca o worktree com merge --ff-only e segue o caminho normal (report/snapshot/check).
+# Desligada (padrao), o executor externo continua commitando no worktree do motor como antes.
+
+DELIVERY_ENV = 'ORQUESTRAGEM_DELIVERY'
+INBOX_ENV, OUTBOX_ENV = 'ORQUESTRAGEM_INBOX_ROOT', 'ORQUESTRAGEM_OUTBOX_ROOT'
+INBOX_DEFAULT, OUTBOX_DEFAULT = r'C:\Orquestragem\caixa', r'C:\Orquestragem\entregas'
+BUNDLE_MAX_ENV = 'ORQUESTRAGEM_BUNDLE_MAX_BYTES'
+BUNDLE_MAX = 32 * 1024 * 1024
+BUNDLE_TEMP_REF = 'refs/orquestragem/entrega/'
+BUNDLE_EXECUTOR = 'bundle'
+
+
+def bundle_delivery():
+    return os.environ.get(DELIVERY_ENV) == 'bundle'
+
+
+def inbox_root():
+    return Path(os.environ.get(INBOX_ENV) or INBOX_DEFAULT)
+
+
+def outbox_root():
+    return Path(os.environ.get(OUTBOX_ENV) or OUTBOX_DEFAULT)
+
+
+def bundle_max():
+    raw = os.environ.get(BUNDLE_MAX_ENV)
+    try:
+        value = int(raw) if raw else BUNDLE_MAX
+    except ValueError:
+        value = BUNDLE_MAX
+    return value if value > 0 else BUNDLE_MAX
+
+
+def bundle_brief_text(ctx, inbox, outbox, ref):
+    attempt = ctx['attempt']
+    lines = _brief_lines(ctx)
+    lines += ['', '## Arquivos aprovados (somente estes podem mudar)'] + ['- ' + n for n in ctx['approved']]
+    lines += ['', '## Entrega por bundle', '',
+              'Voce NAO tem acesso ao worktree do motor. Trabalhe numa copia sua:', '',
+              '1. `git clone --branch %s "%s" <sua pasta>`' % (ctx['branch'], inbox / 'base.bundle'),
+              '2. Edite SOMENTE os arquivos aprovados e faca `git commit` no branch %s (sem merge).' % ctx['branch'],
+              '3. `git bundle create "%s" %s` (so este ref; nada de HEAD, tags ou outros branches).' % (outbox, ref),
+              '4. `python -I -B scripts/fabrica.py deliver --attempt %s`' % attempt['id'],
+              '   O motor importa o bundle, confere e roda report, snapshot e o check do dono.',
+              '5. PARE. Nao rode `review` nem `gate-apply`: a revisao e de outro agente.', '']
+    return '\n'.join(lines)
+
+
+def bundle_adapter(ctx):
+    """Caixa com brief + base.bundle, Attempt despachado aguardando a entrega e evento no outbox."""
+    engine, store, attempt, worktree = ctx['engine'], ctx['store'], ctx['attempt'], ctx['worktree']
+    inbox = inbox_root() / attempt['id']
+    outbox = outbox_root() / ('%s.bundle' % attempt['id'])
+    ref = 'refs/heads/' + ctx['branch']
+    base = _git(worktree, 'rev-parse', 'HEAD').stdout.strip()
+    text = bundle_brief_text(ctx, inbox, outbox, ref)
+    confirmed = engine('attempt_confirm', {'attempt_id': attempt['id'], 'expected_revision': attempt['revision'],
+                                           'provider_refs': {'executor': 'external',
+                                                             'awaiting': attempt['executor']['agent'],
+                                                             'brief': 'brief.md', 'delivery': 'bundle'}})
+    leased = attempt_leases.claim(store, attempt['id'], ttl=EXTERNAL_LEASE)
+    effect = str(uuid.uuid5(uuid.UUID(attempt['id']), EFFECT_EXTERNAL))
+    request = {'task_id': attempt['task_id'], 'attempt_id': attempt['id'], 'agent': attempt['executor']['agent'],
+               'model': attempt['executor']['model'], 'role': roles.role_of(ctx['task']), 'delivery': 'bundle',
+               'brief': str(inbox / 'brief.md'), 'brief_sha256': _sha(text), 'inbox': str(inbox),
+               'outbox': str(outbox), 'ref': ref, 'base': base, 'worktree': str(worktree), 'branch': ctx['branch'],
+               'approved': list(ctx['approved']), 'profile': ctx['profile'], 'criteria': list(ctx['criteria']),
+               'require_paths': list(ctx.get('require_paths') or ())}
+    attempt_dispatch.begin_effect(store, attempt['id'], leased['fencing_token'], effect, EFFECT_EXTERNAL, request)
+    inbox.mkdir(parents=True, exist_ok=True)
+    (inbox / 'brief.md').write_text(text, encoding='utf-8')
+    target = inbox / 'base.bundle'
+    if target.exists():
+        target.unlink()
+    _git(worktree, 'bundle', 'create', '-q', str(target), ctx['branch'])
+    attempt_dispatch.finish_effect(store, attempt['id'], leased['fencing_token'], effect, 'confirmed',
+                                   'awaiting bundle delivery')
+    return {'adapter': 'external', 'delivery': 'bundle', 'decision': 'awaiting_external',
+            'brief': str(inbox / 'brief.md'), 'inbox': str(inbox), 'outbox': str(outbox), 'ref': ref,
+            'effect_id': effect, 'confirmed_revision': confirmed['revision'], 'agent': attempt['executor']['agent']}
+
+
+class BundleRefused(ContractError):
+    """Bundle recusado: code vira o codigo da falha fechada; escalate para o que parece tentativa de fuga."""
+
+    def __init__(self, code, message, escalate=False):
+        super().__init__(message)
+        self.code, self.escalate = code, escalate
+
+
+def copy_bundle(source, target, limit):
+    """Copia o bundle para o estado do motor lendo no maximo limit+1 bytes (o original pode mudar depois).
+    None se ainda nao existe."""
+    if not os.path.lexists(source):
+        return None
+    if os.path.islink(source) or not os.path.isfile(source):
+        raise BundleRefused('bundle_unreadable', 'a entrega precisa ser um arquivo comum', escalate=True)
+    try:
+        handle = open(source, 'rb')
+    except OSError as exc:
+        raise BundleRefused('bundle_unreadable', 'bundle ilegivel: %s' % exc.__class__.__name__) from None
+    with handle:
+        if os.fstat(handle.fileno()).st_size > limit:
+            raise BundleRefused('bundle_too_large', 'bundle maior que %d bytes' % limit)
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise BundleRefused('bundle_too_large', 'bundle maior que %d bytes' % limit)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return data
+
+
+def _z(text):
+    return [item for item in text.split('\0') if item]
+
+
+def import_bundle(worktree, copy, *, ref, base, approved, temp_ref):
+    """Confere e importa o bundle no worktree do motor (ff-only). Devolve {'commit','paths'}."""
+    if _git(worktree, 'bundle', 'verify', '-q', str(copy), check=False).returncode != 0:
+        raise BundleRefused('bundle_invalid', 'git bundle verify recusou o bundle')
+    heads = [line.split(' ', 1) for line in _git(worktree, 'bundle', 'list-heads', str(copy)).stdout.splitlines()
+             if line.strip()]
+    if len(heads) != 1 or len(heads[0]) != 2 or heads[0][1] != ref:
+        raise BundleRefused('bundle_refs', 'o bundle deve conter somente %s (tem: %s)'
+                            % (ref, ', '.join(h[-1] for h in heads)[:200]), escalate=True)
+    tip = heads[0][0]
+    if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', tip):
+        raise BundleRefused('bundle_refs', 'id de commit invalido no bundle', escalate=True)
+    changed, ignored = worktree_state(worktree)
+    if changed or ignored or _git(worktree, 'rev-parse', 'HEAD').stdout.strip() != base:
+        raise ContractError('worktree do motor fora da base do Attempt; entrega nao importada')
+    try:
+        _git(worktree, 'fetch', '-q', '--no-tags', '--no-recurse-submodules', str(copy), '+%s:%s' % (ref, temp_ref))
+        delivered = _git(worktree, 'rev-parse', '--verify', temp_ref + '^{commit}').stdout.strip()
+        if delivered != tip:
+            raise BundleRefused('bundle_refs', 'ref importado difere do anunciado no bundle', escalate=True)
+        if delivered == base:
+            raise NoChanges('o bundle nao traz nenhum commit novo sobre a base')
+        if _git(worktree, 'merge-base', '--is-ancestor', base, delivered, check=False).returncode != 0:
+            raise BundleRefused('bundle_not_descendant', 'o HEAD entregue nao descende da base do Attempt')
+        if _git(worktree, 'rev-list', '--merges', '%s..%s' % (base, delivered)).stdout.strip():
+            raise BundleRefused('bundle_merge', 'o bundle traz commits de merge; entregue historia linear')
+        # todo caminho tocado em qualquer commit novo (nao so no diff final) e todo modo de arquivo
+        touched = set(_z(_git(worktree, '-c', 'core.quotePath=false', 'log', '--format=', '--name-only', '-z',
+                              '--no-renames', '%s..%s' % (base, delivered)).stdout))
+        raw = _git(worktree, 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', base, delivered).stdout
+        final = set()
+        items = _z(raw)
+        for meta, rel in zip(items[::2], items[1::2]):
+            fields = meta.lstrip(':').split()
+            if len(fields) < 2 or {fields[0], fields[1]} & {'120000', '160000'}:
+                raise PathRefused('symlinks e submodulos sao recusados: ' + rel[:80])
+            final.add(rel)
+        if not final:
+            raise NoChanges('o bundle nao muda nenhum arquivo em relacao a base')
+        for rel in sorted(touched | final):
+            _inside(worktree, safe_relpath(rel))
+        outside = sorted(p for p in touched | final if p not in set(approved))
+        if outside:
+            raise OutsideApproved('mudanca fora dos arquivos aprovados: ' + ', '.join(outside)[:300])
+        hidden = _git(worktree, 'check-ignore', '--no-index', '--', *sorted(final), check=False)
+        if hidden.returncode == 0:
+            raise PathRefused('o bundle traz caminhos ignorados: ' + ' '.join(hidden.stdout.split())[:200])
+        if hidden.returncode not in (0, 1):
+            raise ContractError('git check-ignore failed: ' + hidden.stderr.strip()[:200])
+        _git(worktree, 'merge', '-q', '--ff-only', temp_ref)
+    finally:
+        _git(worktree, 'update-ref', '-d', temp_ref, check=False)
+    if _git(worktree, 'rev-parse', 'HEAD').stdout.strip() != delivered or any(worktree_state(worktree)):
+        _discard(worktree, base)
+        raise ContractError('worktree do motor nao ficou limpo no commit entregue')
+    return {'commit': delivered, 'paths': sorted(final)}
+
+
+def _reviewer(engine, task, attempt_id, executor_agent):
+    """Quem revisa: outro agente, de familia nao local (o dispatcher nunca revisa)."""
+    try:
+        reviewer = engine('route', {'task_kind': task['kind'], 'role': 'revisor', 'attempt_id': attempt_id})
+    except (ContractError, ValueError) as exc:
+        reviewer = {'decision': 'wait', 'reason': _mask(str(exc))[:200]}
+    if reviewer.get('agent') == executor_agent:
+        reviewer = {'decision': 'wait', 'reason': 'revisor nao pode ser o executor (%s): registre outro agente '
+                                                  'revisor (ex.: claude-revisor)' % executor_agent}
+    return reviewer
+
+
+def _bundle_request(store, attempt_id):
+    with store.transaction() as db:
+        attempt_dispatch._outbox(db)
+        row = db.execute('SELECT request FROM contract_outbox WHERE effect_id=? AND attempt_id=? AND kind=?',
+                         (str(uuid.uuid5(uuid.UUID(attempt_id), EFFECT_EXTERNAL)), attempt_id,
+                          EFFECT_EXTERNAL)).fetchone()
+    request = json.loads(row[0]) if row else {}
+    return request if request.get('delivery') == 'bundle' else None
+
+
+def deliver_bundle(store, project_id, attempt_id, *, engine, state):
+    """Operacao `attempt_deliver` (fabrica.py deliver --attempt ID): importa o bundle do executor externo."""
+    entry = store.catalog().get(attempt_id if isinstance(attempt_id, str) else '', {})
+    if entry.get('kind') != 'Attempt' or entry['data']['project_id'] != project_id:
+        raise ValueError('Tentativa não pertence a este projeto.')
+    attempt = entry['data']
+    request = _bundle_request(store, attempt_id)
+    if request is None:
+        raise ValueError('Tentativa sem entrega por bundle (despache com ORQUESTRAGEM_DELIVERY=bundle).')
+    if attempt['state'] not in ('dispatched', 'running'):
+        raise ValueError('Tentativa não aguarda entrega (estado %s).' % attempt['state'])
+    lock = _lock(attempt['task_id'])
+    if not lock.acquire(blocking=False):
+        raise ValueError('Aguarde: outra entrega ou despacho desta tarefa em andamento.')
+    try:
+        return _deliver_locked(store, attempt, request, engine=engine, state=state)
+    finally:
+        lock.release()
+
+
+def _deliver_locked(store, attempt, request, *, engine, state):
+    worktree = (Path(state) / 'orquestragem' / 'worktrees' / attempt['task_id'] / ('a%d' % attempt['number'])).resolve()
+    if worktree != Path(request['worktree']).resolve():
+        raise ContractError('worktree do pedido difere do caminho do motor')
+    copy = Path(state) / 'orquestragem' / 'entregas' / ('%s.bundle' % attempt['id'])
+    limit = bundle_max()
+    evidence = {'executor': BUNDLE_EXECUTOR, 'outbox': request['outbox'], 'ref': request['ref'],
+                'base': request['base'], 'approved': request['approved'], 'limit_bytes': limit}
+    out = {'adapter': 'bundle', 'attempt_id': attempt['id'], 'task_id': attempt['task_id'],
+           'agent': attempt['executor']['agent']}
+    try:
+        data = copy_bundle(Path(request['outbox']), copy, limit)
+        if data is None:  # ainda nao entregue: nada muda, o executor pode chamar de novo
+            raise ValueError('Tentativa sem bundle entregue em %s.' % request['outbox'])
+        evidence.update(bundle_sha256=hashlib.sha256(data).hexdigest(), bundle_bytes=len(data), copy=str(copy))
+        applied = import_bundle(worktree, copy, ref=request['ref'], base=request['base'],
+                                approved=request['approved'], temp_ref=BUNDLE_TEMP_REF + attempt['id'])
+    except BundleRefused as exc:
+        failure = DispatchFailure(exc.code, str(exc), escalate=exc.escalate, evidence=evidence)
+    except NoChanges as exc:
+        failure = DispatchFailure('no_changes', str(exc), evidence=evidence)
+    except OutsideApproved as exc:
+        failure = DispatchFailure('outside_approved', str(exc), escalate=True, evidence=evidence)
+    except PathRefused as exc:
+        failure = DispatchFailure('path_escape', str(exc), escalate=True, evidence=evidence)
+    except ContractError as exc:
+        failure = DispatchFailure('bundle_error', str(exc), escalate=True, evidence=evidence)
+    else:
+        failure = None
+    if failure is not None:
+        _discard(worktree, request['base'])
+        return dict(out, **fail_closed(store, state, attempt['id'], failure))
+    ctx = dict(engine=engine, store=store, state=state, attempt=store.get(attempt['id']), profile=request['profile'],
+               criteria=request['criteria'], require_paths=request['require_paths'])
+    out = deliver(ctx, applied, evidence, out)
+    if out.get('report') == 'reported':
+        out['reviewer'] = _reviewer(engine, store.get(attempt['task_id']), attempt['id'], attempt['executor']['agent'])
+        out['decision'] = 'reported'
+        out['next'] = 'revisao independente (review) e gate-apply por outro agente; o dispatcher nunca revisa'
+    return out
 
 
 def approved_paths(task, context_names, require):
@@ -2211,6 +2482,13 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
         if not claude_binary():
             return {'decision': 'refused', 'code': 'claude_cli_missing', 'task_id': task_id, 'attempt_spent': False,
                     'reason': 'claude CLI nao encontrado (PATH, ORQUESTRAGEM_CLAUDE_BIN ou WinGet)'}
+    elif kind == 'external' and bundle_delivery():  # entrega por bundle: mesmo conjunto aprovado da rota claude
+        approved = approved_paths(task, [safe_relpath(f) for f in req.get('context_files') or []],
+                                  require_paths(req))
+        if not approved:  # recusa antes do open: nenhuma tentativa gasta
+            return {'decision': 'refused', 'code': 'no_approved_paths', 'task_id': task_id, 'attempt_spent': False,
+                    'reason': 'entrega por bundle precisa de arquivos aprovados: --context, --require-path ou '
+                              'arquivos nomeados na tarefa'}
     # base com as entregas das dependencias: conflito nao abre Attempt (nenhuma tentativa gasta) e o
     # checkout do dono nunca e tocado; a decisao de resolver ou integrar e do dono
     base = engine('worktree_base', {'task_id': task_id})
@@ -2314,14 +2592,7 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
         return dict(out, **fail_closed(store, state, attempt['id'], DispatchFailure(
             'dispatch_error', '%s: %s' % (exc.__class__.__name__, _mask(str(exc))[:480]), escalate=True)))
     if kind in ('local', 'claude') and out.get('report') == 'reported':
-        try:  # quem revisa: outro agente, de familia nao local
-            reviewer = engine('route', {'task_kind': task['kind'], 'role': 'revisor', 'attempt_id': attempt['id']})
-        except (ContractError, ValueError) as exc:
-            reviewer = {'decision': 'wait', 'reason': _mask(str(exc))[:200]}
-        if reviewer.get('agent') == executor['agent']:
-            reviewer = {'decision': 'wait', 'reason': 'revisor nao pode ser o executor (%s): registre outro agente '
-                                                      'revisor (ex.: claude-revisor)' % executor['agent']}
-        out['reviewer'] = reviewer
+        out['reviewer'] = _reviewer(engine, task, attempt['id'], executor['agent'])
         out['decision'] = 'reported'
         out['next'] = 'revisao independente (review) e gate-apply por outro agente; o dispatcher nunca revisa'
     return out
@@ -2521,6 +2792,8 @@ def control(folder, op, req, *, engine, store, state):
                              if e['attempt_state'] in ('dispatched', 'running')]}
     if op == 'dispatch_status':
         return status(store, project_id, _task_ref(store, project_id, req.get('task_id')))
+    if op == 'attempt_deliver':
+        return deliver_bundle(store, project_id, req.get('attempt_id'), engine=engine, state=state)
     wait = _wait_of(req)
     if op == 'dispatch_once':
         work = lambda: dispatch_once(store, project_id, req, engine=engine, state=state, repo=folder)

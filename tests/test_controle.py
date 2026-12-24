@@ -277,6 +277,8 @@ class AgentControlTests(unittest.TestCase):
         for agent, role in (("gestor", "gestor"), ("exec", "executor"), ("rev", "reviewer"), ("chk", "checker")):
             for op in ops:
                 req = {"action": op, "attempt_id": "a1"}
+                if op in panel.CHECKER_OPS and role == "checker":
+                    continue  # served by check_queue, never by control(): tests/test_check_queue.py
                 if op in panel.AGENT_OPS[role] and op not in panel.OWNER_ONLY:
                     self.assertEqual(self.call(agent, req), {"ok": True}, (agent, op))
                 else:
@@ -287,7 +289,7 @@ class AgentControlTests(unittest.TestCase):
             self.assertIn(op, panel.AGENT_OPS["gestor"])
         names = set(panel.ENGINE_OPS) | set(panel.dispatcher.OPS) | {
             "task_plan", "task_admit", "send", "poll", "reconcile", "mode", "load", "unload", "diff",
-            "project", "workers", "overview"}
+            "project", "workers", "overview"} | panel.CHECKER_OPS
         self.assertLessEqual(set().union(*panel.AGENT_OPS.values()) | panel.OWNER_ONLY, names)
 
     def test_owner_only_refused_for_every_role(self):
