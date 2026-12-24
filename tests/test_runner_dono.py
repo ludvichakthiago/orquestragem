@@ -42,9 +42,7 @@ GOOD = ('import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):
 FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'coder_rodada7_search_vazio.txt'
 
 
-def git(cwd, *args):
-    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=str(cwd),
-                          check=True, capture_output=True, text=True).stdout
+from git_teste import git  # noqa: E402 (repete uma vez falha passageira e mostra o stderr)
 
 
 class OwnerRunnerTests(unittest.TestCase):
@@ -196,6 +194,90 @@ class OwnerRunnerTests(unittest.TestCase):
         self.assertEqual((prof['result'], prof['exit_code']), ('fail', 1), self.text(prof))
         self.assertIn('lote(s) sem marcador valido, primeiro: test_sai.T.test_x', self.text(prof))
         self.assertIn('errors=1', self.text(prof))
+        self.assertIn('repetindo sozinho o lote de test_sai.T.test_x', self.text(prof))  # crash repete uma vez
+        self.assertNotIn('intermitente', self.text(prof))
+
+    # repeticao do lote que falhou (so no modo --jobs) e resumo com os ids
+    @staticmethod
+    def flaky(name, first='raise RuntimeError("falha passageira simulada")'):
+        """Teste que falha (ou derruba o processo) so na primeira vez: a marca fica fora do worktree."""
+        return ('import os, unittest\n\nFLAG = os.path.join(os.getcwd(), "..", "marca-%s")\n\n\n'
+                'class T(unittest.TestCase):\n    def test_v(self):\n        if not os.path.exists(FLAG):\n'
+                '            open(FLAG, "w").close()\n            %s\n\n'
+                '    def test_w(self):\n        self.assertTrue(1)\n' % (name, first))
+
+    def test_parallel_batch_that_passes_on_retry_is_ok_and_marked_intermittent(self):
+        self.deliver({'tests/test_bom.py': GOOD, 'tests/test_vai.py': self.flaky('vai')})
+        prof = self.parallel()
+        text = self.text(prof)
+        self.assertEqual((prof['result'], prof['exit_code']), ('pass', 0), text)
+        self.assertIn('repetindo sozinho o lote de test_vai.T.test_v (2 teste(s))', text)
+        self.assertIn('falha passageira simulada', text)  # a saida da primeira rodada continua guardada
+        self.assertIn('runner do dono: intermitente: test_vai.T.test_v (passou na repeticao)', text)
+        self.assertIn('[runner do dono] OK: ran=4 failures=0 errors=0 skipped=0; codigo 0; '
+                      'intermitente: 1 teste(s) (passou na repeticao)', text)
+
+    def test_parallel_batch_that_crashes_once_is_retried(self):
+        self.deliver({'tests/test_bom.py': GOOD, 'tests/test_cai.py': self.flaky('cai', 'os._exit(3)')})
+        prof = self.parallel()
+        text = self.text(prof)
+        self.assertEqual(prof['result'], 'pass', text)
+        self.assertIn('intermitente: test_cai.T.test_v (lote sem marcador) (passou na repeticao)', text)
+
+    def test_parallel_failure_in_both_runs_fails_with_ids_and_trace_in_the_summary(self):
+        bad = GOOD.replace('assertEqual(2, 2)', 'assertEqual(2, 3)')
+        self.deliver({'tests/test_bom.py': GOOD, 'tests/test_ruim.py': bad,
+                      'tests/test_erro.py': GOOD.replace('self.assertTrue(1)', 'raise MemoryError("sem memoria")')})
+        prof = self.parallel()
+        text = self.text(prof)
+        self.assertEqual((prof['result'], prof['exit_code']), ('fail', 1), text)
+        self.assertIn('ran=6 failures=1 errors=1', text)
+        self.assertEqual(text.count('repetindo sozinho o lote'), 2)
+        summary = text[text.index('runner do dono: resumo, 2 teste(s) com falha/erro:'):]
+        self.assertIn('  FAIL test_ruim.T.test_b', summary)
+        self.assertIn('  ERROR test_erro.T.test_a', summary)
+        self.assertIn('Traceback (most recent call last):', summary)
+        self.assertIn('MemoryError: sem memoria', summary)  # a ultima linha (a excecao) sempre entra
+        self.assertIn('AssertionError: 2 != 3', summary)
+        self.assertNotIn('intermitente', text)
+
+    def test_serial_mode_never_retries_but_prints_the_summary(self):
+        self.deliver({'tests/test_vai.py': self.flaky('serial')})
+        prof = self.profile()
+        text = self.text(prof).replace('\r\n', '\n')
+        self.assertEqual(prof['result'], 'fail', text)
+        self.assertNotIn('repetindo', text)
+        self.assertIn('runner do dono: resumo, 1 teste(s) com falha/erro:\n  ERROR test_vai.T.test_v', text)
+        self.assertIn('RuntimeError: falha passageira simulada', text)
+
+    def test_summary_is_bounded(self):
+        import runner_testes_dono as runner
+        many = [{'id': 'mod.C.test_%03d' % i, 'kind': 'ERROR', 'lines': ['x' * 190] * 6} for i in range(20)]
+        text = runner.summary(many, ['mod.C.flaky_%d' % i for i in range(30)])
+        self.assertLess(len(text), runner.SUMMARY_CHARS + 200)
+        self.assertIn('outro(s) omitido(s)', text)
+        self.assertTrue(text.splitlines()[-1].startswith('runner do dono: intermitente: mod.C.flaky_0'))
+        self.assertEqual(runner.summary([], []), '')
+        self.assertEqual(runner._trace('a\nb\nc\nd\ne\nf\ng\nError: fim'), ['a', 'b', 'c', 'd', '...', 'Error: fim'])
+        self.assertEqual(runner._clean_problems([{'id': 1}, 'x', {'id': 'a', 'kind': 'FAIL', 'lines': ['l', 2]}]),
+                         [{'id': 'a', 'kind': 'FAIL', 'lines': ['l']}])
+
+    def test_stored_output_keeps_head_and_tail_with_redaction(self):
+        head = 'INICIO comando token=ghp_HEADSECRET1234567890\n' + 'h' * 3000 + '\n'
+        middle = ''.join('linha do meio %06d\n' % i for i in range(20000))
+        tail = 'api_key=abcdefghijklmnop\nrunner do dono: resumo, 1 teste(s)\nFIM\n'
+        for text in (head + middle + tail, head + middle[:30000] + tail):  # janela unica e janelas separadas
+            out = gc.redact(text)
+            self.assertLessEqual(len(out.encode('utf-8')), gc.OUTPUT_LIMIT)
+            self.assertTrue(out.startswith('INICIO comando [REDACTED]'), out[:80])
+            self.assertIn('[... meio da saida omitido ...]', out)
+            self.assertTrue(out.endswith('runner do dono: resumo, 1 teste(s)\nFIM\n'))
+            self.assertIn('[REDACTED]', out[-200:])
+            self.assertNotIn('HEADSECRET', out)
+            self.assertNotIn('abcdefghijklmnop', out)
+        self.assertEqual(gc.redact('curto token=abc\n'), 'curto [REDACTED]\n')
+        once = gc.redact(head + middle + tail)
+        self.assertEqual(gc.redact(once + '\n[runner do dono] OK').count('[... meio da saida omitido ...]'), 1)
 
     def test_parallel_deadline_kills_the_slow_batch(self):
         slow = ('import time, unittest\n\n\nclass L(unittest.TestCase):\n    def test_l(self):\n'

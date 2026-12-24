@@ -1,7 +1,7 @@
 ﻿---
 name: fabrica-motor
 description: Como gestor, divide o pedido do dono em tarefas do motor Orquestragem (criacao, plano, admissao) e DELEGA a execucao com dispatch; o executor do papel trabalha no worktree e a revisao independente e o quality gate ficam com outro agente. Use para qualquer tarefa que precise de entrega verificada ou troca de agente.
-version: 1.12.0
+version: 1.13.0
 platforms: [windows]
 ---
 
@@ -32,6 +32,7 @@ Todos imprimem um JSON. Erro vem como `{"error": ...}`: leia a mensagem e aja, n
   Confira no JSON que `artifacts` lista `tests/test_regression_short_sha.py`. Caminho ignorado pelo `.gitignore` nunca vira artefato (nao entra no commit).
 - Tarefa que so pode comecar depois de outra: crie a base primeiro, guarde o `task_id` completo do JSON e crie a dependente com `--depends-on TASK_ID` (repita para varias, ate 16). `--depends-on TASK_ID:approved` exige a entrega aprovada pelo dono; o padrao `completed` libera quando a base passa no gate (e, se for implementacao, quando o dono aprova a entrega). Exemplo:
   `python -I -B scripts/fabrica.py create --kind implementation --role dev --requirement 'Usar o helper novo no painel' --criterion 'c1|Suite passa|test' --depends-on 0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b`
+  A dependente vai SOZINHA quando o dono aprovar a base: acrescente no mesmo `create` `--auto-dispatch` e os flags que voce passaria no `dispatch` (`--mechanical`, `--model`, `--context`, `--require-path`, `--executor`, `--profile`), ex.: `... --depends-on TASK_ID --auto-dispatch --mechanical --context dashboard/x.py`. Depois disso voce NAO admite nem despacha a dependente: so acompanha com `status --task ID` (`auto_dispatch.code` `dispatched` = "despachada automaticamente apos sua aprovacao"; `modo_jogo`, `capacity`, `check_busy`, `gpu_busy` ou `wait` = o motor despacha sozinho depois). Sem `--auto-dispatch` (ou em security, que exige token) o `status` diz "liberada, aguardando gestor": ai voce faz `admit` e `dispatch` como sempre.
   Dependencias so existem no `create` (depois a tarefa fica congelada). Id desconhecido, de outro projeto, cancelado, autodependencia, condicao invalida ou ciclo sao recusados. Enquanto a base nao libera, `plan` mostra a dependente em `waiting` e `admit`/`dispatch` recusam: despache a base primeiro e nao tente forcar a dependente. O worktree da dependente ja parte das entregas aprovadas das bases (dependencia `analysis` nao muda nada), e o diff dela mede so o proprio trabalho; nao copie arquivos da base nem integre nada no branch do dono.
 - `python -I -B scripts/fabrica.py route --task ID` (ou `--role PAPEL`, `--mechanical`, `--attempt ID` para revisor) diz qual modelo ou agente usar. `wait` significa sem vaga local ou sem orcamento externo autorizado: nao troque por outro modelo.
 - `python -I -B scripts/fabrica.py plan` mostra tarefas prontas, esperando e a capacidade; `task_revision` traz a revisao atual de cada tarefa listada (use-a no `admit`) e `artifacts` os arquivos que cada uma precisa entregar.
@@ -55,7 +56,7 @@ Criterios sempre entre aspas simples: `'c1|Testes passam|test'`. Sem aspas o `|`
 ## Ordem (voce e o gestor)
 
 1. Divida o pedido do dono em tarefas pequenas, cada uma com criterios e um papel (`dev`, `security`, `ux`).
-2. `create` para cada tarefa, na ordem: base antes, dependente com `--depends-on` o `task_id` da base
+2. `create` para cada tarefa, na ordem: base antes, dependente com `--depends-on` o `task_id` da base e `--auto-dispatch` com os parametros do dispatch (ela vai sozinha apos a aprovacao do dono; para ela pule os passos 4 e 5 e so acompanhe o `status`)
 3. `plan`
 4. `admit --revision <atual>`
 5. `dispatch --task ID` (com `--mechanical` e `--context` quando couber). Ele volta em ate 240 s; com `running` o motor continua sozinho. Um comando so: na rota local o motor confere o bastao e a reserva, solta o seu modelo, mede a folga e so entao carrega o coder (e o descarrega ao terminar se foi ele que carregou). Voce para aqui: nao edite codigo, nao rode `open`, `worktree`, `confirm`, `report`, `snapshot` nem `check` por conta propria.

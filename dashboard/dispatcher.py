@@ -2732,6 +2732,26 @@ def _gate(store, project_id, task):
     return gate
 
 
+def _dependency_gaps(store, project_id, task):
+    """[(dep_id, falta)] das dependencias ainda nao liberadas, com a mesma regra de task_scheduler.plan:
+    'gate' (base nao concluida), 'aprovacao do dono' (concluida, entrega nao aprovada) ou 'base <estado>'
+    (cancelada ou falha: nao libera mais)."""
+    if not task['dependencies']:
+        return []
+    tasks = _project_tasks(store, project_id)
+    gaps = []
+    for d in task['dependencies']:
+        base = tasks.get(d['task_id'])
+        if base is None or base['state'] in ('cancelled', 'failed'):
+            gaps.append((d['task_id'], 'base %s' % (base['state'] if base else 'ausente')))
+        elif base['state'] != 'completed':
+            gaps.append((d['task_id'], 'gate'))
+        elif (base['delivery_decision'] not in ('approved', 'not_applicable')
+              or (d['condition'] == 'approved' and base['delivery_decision'] != 'approved')):
+            gaps.append((d['task_id'], 'aprovacao do dono'))
+    return gaps
+
+
 def status(store, project_id, task_id):
     """Estado inequivoco de uma tarefa para o gestor: rodando (fase, desde quando), entregue aguardando
     revisao, decisao do gate, espera, e tentativas usadas/max segundo o motor. Somente leitura."""
@@ -2761,6 +2781,19 @@ def status(store, project_id, task_id):
     gate = _gate(store, project_id, task)
     if gate is not None:
         out['gate'] = gate
+    try:
+        from . import auto_dispatch
+    except ImportError:
+        import auto_dispatch
+    auto = auto_dispatch.view(store, task_id)
+    out['auto_dispatch'] = auto
+    # o motor (auto_dispatch.release) so cuida de dependente com parametros gravados e sem Attempt;
+    # depois do primeiro Attempt (reparo) o gestor volta a despachar
+    automatic = bool(auto.get('enabled') and task['dependencies'] and not attempts
+                     and task.get('role') not in auto_dispatch.NO_AUTO_ROLES)
+    gaps = _dependency_gaps(store, project_id, task)
+    if gaps:
+        out['waiting_on'] = [{'task_id': dep, 'missing': why} for dep, why in gaps]
     verdict = (gate or {}).get('decision')
     hint = STATUS_HINT % task_id
     counts = 'tentativas usadas %d/%d (numero do motor)' % (used, cap)
@@ -2809,12 +2842,37 @@ def status(store, project_id, task_id):
         code = 'waiting_retry'
         message = 'em espera sem tentativa gasta: %s; nova tentativa a partir de %s; %s' % (
             mark['reason'][:200], mark['next_retry_at'], counts)
-        nxt = 'depois de %s rode dispatch --task %s (ou dispatch --once)' % (mark['next_retry_at'], task_id)
+        if automatic:
+            nxt = ('o varredor tenta de novo sozinho depois de %s (a cada %d s); nao rode dispatch; so acompanhe %s'
+                   % (mark['next_retry_at'], auto_dispatch.SWEEP_INTERVAL, hint))
+        else:
+            nxt = 'depois de %s rode dispatch --task %s (ou dispatch --once)' % (mark['next_retry_at'], task_id)
     elif task['state'] == 'ready' and (task_id in repairs(store) or gate_repaired(store, task)):
         code = 'repair'
         failed = ((current or {}).get('failure') or {}).get('code') or 'gate'
         message = '%s falhou (%s) e a tarefa voltou a ready para reparo; %s' % (label, failed, counts)
         nxt = 'rode SO dispatch --task %s de novo (o motor readmite); nao rode admit' % task_id
+    elif task['state'] == 'ready' and gaps:
+        code = 'waiting_dependency'
+        pending = ', '.join('%s (falta: %s)' % (dep[:8], why) for dep, why in gaps)
+        message = 'aguardando %s; %s' % (pending, counts)
+        if any(why.startswith('base ') for _, why in gaps):
+            nxt = 'aguardando %s; a dependencia nao libera mais: informe o dono' % pending
+        elif automatic:
+            nxt = 'aguardando %s; sai sozinha (o motor despacha quando liberar); so acompanhe %s' % (pending, hint)
+        else:
+            nxt = ('aguardando %s; admit recusa ate liberar; depois admit --task %s e dispatch'
+                   % (pending, task_id))
+    elif task['state'] == 'ready' and auto.get('code') in ('awaiting_gestor', 'refused'):
+        code = 'ready'
+        message = '%s; %s' % (auto['message'], counts)
+        nxt = 'admit --task %s --revision %d e depois dispatch (o motor nao despacha sozinho esta tarefa)' % (
+            task_id, task['revision'])
+    elif task['state'] == 'ready' and automatic:
+        code = 'ready'
+        message = '%s; %s' % (auto.get('message') or 'liberada; o motor despacha sozinho', counts)
+        nxt = ('sera despachada automaticamente (varredor a cada %d s); nao rode admit nem dispatch; so acompanhe %s'
+               % (auto_dispatch.SWEEP_INTERVAL, hint))
     elif task['state'] == 'ready':
         code = 'ready'
         message = 'tarefa pronta, ainda nao admitida; %s' % counts

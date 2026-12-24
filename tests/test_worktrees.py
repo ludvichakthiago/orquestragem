@@ -1,6 +1,5 @@
 """Worktree isolation on throwaway Git repositories."""
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,9 +10,7 @@ from contracts import ContractError
 import worktrees
 
 
-def git(cwd, *args):
-    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=str(cwd),
-                          check=True, capture_output=True, text=True).stdout
+from git_teste import git  # noqa: E402 (repete uma vez falha passageira e mostra o stderr)
 
 
 class WorktreeTests(unittest.TestCase):

@@ -17,12 +17,12 @@ Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
 |---|---|
 | `plan` | lista tarefas prontas, em espera e a capacidade |
 | `usage` | mostra VRAM, RAM e tokens reservados |
-| `create` | cria uma tarefa pronta com requisitos e criterios (cada criterio exige tipos de evidencia); `--role` define o papel (padrao `dev`); `--artifact 'ID\|descricao\|arquivos'` cria um criterio `artifact` (arquivos que o commit entregue precisa conter; o motor tambem deriva um quando o pedido nomeia um arquivo novo); `--depends-on ID[:completed\|approved]` (repita) faz a tarefa esperar outra (veja Tarefas dependentes) |
+| `create` | cria uma tarefa pronta com requisitos e criterios (cada criterio exige tipos de evidencia); `--role` define o papel (padrao `dev`); `--artifact 'ID\|descricao\|arquivos'` cria um criterio `artifact` (arquivos que o commit entregue precisa conter; o motor tambem deriva um quando o pedido nomeia um arquivo novo); `--depends-on ID[:completed\|approved]` (repita) faz a tarefa esperar outra (veja Tarefas dependentes); `--auto-dispatch` com os flags do dispatch grava os parametros para o motor despachar a dependente sozinho quando o dono aprovar a base |
 | `route` | consulta qual modelo ou agente executa um papel (somente leitura) |
 | `admit` | reserva a vaga de uma tarefa pronta |
 | `gpu-release` | o gestor descarrega o proprio modelo (`keep_alive=0`) para liberar a GPU ao coder local; recusa qualquer outro modelo |
 | `dispatch` | o motor entrega a tarefa admitida ao executor do papel: local (Ollama devolve blocos SEARCH/REPLACE que o motor aplica e converte em diff conferido, commit, report, snapshot e check) ou externo (brief ao lado do worktree e evento no outbox); `--once` e `--pending` |
-| `status` | estado inequivoco de uma tarefa (`--task` com id completo ou prefixo de 8+): `running` com fase e desde quando, `delivered_awaiting_review`, `completed`, `blocked`, `repair`, `waiting_retry`, `awaiting_external`, `admitted`, `ready` ou `stalled`; veredito atual do gate, resultado do ultimo dispatch destacado e tentativas usadas/max do motor |
+| `status` | estado inequivoco de uma tarefa (`--task` com id completo ou prefixo de 8+): `running` com fase e desde quando, `delivered_awaiting_review`, `completed`, `blocked`, `repair`, `waiting_retry`, `waiting_dependency` (com `waiting_on`: id e o que falta, `gate` ou `aprovacao do dono`), `awaiting_external`, `admitted`, `ready` ou `stalled`; veredito atual do gate, resultado do ultimo dispatch destacado e tentativas usadas/max do motor |
 | `open` | abre o Attempt da tarefa admitida |
 | `worktree` | cria o worktree isolado do Attempt |
 | `confirm` | confirma o despacho com as referencias do provedor |
@@ -34,7 +34,7 @@ Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
 | `gate-apply` | aplica o veredito: conclui, repara ou escala |
 | `handoff` | troca o executor se houver sinal de cota ou lease expirada |
 
-Ordem do gestor: create, plan, admit, dispatch, status (a cada poucos minutos enquanto `running`); depois review (outro agente) e gate-apply. O executor externo segue o brief: trabalho e commit no worktree, report, snapshot, check. A ordem manual (open, worktree, confirm, report, snapshot, check) continua para depuracao.
+Ordem do gestor: create, plan, admit, dispatch, status (dependente criada com `--auto-dispatch`: so status) (a cada poucos minutos enquanto `running`); depois review (outro agente) e gate-apply. O executor externo segue o brief: trabalho e commit no worktree, report, snapshot, check. A ordem manual (open, worktree, confirm, report, snapshot, check) continua para depuracao.
 
 ## Dispatch sem bloquear o gestor
 
@@ -66,6 +66,19 @@ python -I -B scripts/fabrica.py create --requirement 'Usar o modulo X no painel'
 - A base usada fica no meta do Attempt (`a<N>.json`: `base_commit`, `base_ref`, `dependencies`) e no JSON do `dispatch` (`base`). O snapshot, o diff, o `check` e o gate medem so o trabalho da dependente relativo a essa base. O que veio das dependencias nao entra no conjunto da dependente.
 - Conflito entre as entregas: `dispatch` devolve `wait` com `code` `dependency_conflict`, `escalate: true` e os arquivos em `conflicts`. Nenhum Attempt e aberto, nenhuma tentativa e gasta e a tarefa volta a `ready`. O dono decide como resolver. `worktree` manual recusa pelo mesmo motivo.
 - O checkout do dono nunca e alterado: nem branch, nem indice, nem arquivos. Integrar as entregas aprovadas no branch do dono continua decisao dele.
+
+### Despacho automatico da dependente (decisao do dono, 24/12)
+
+Quando o dono aprova pelo painel a entrega que libera uma dependente, a dependente vai sozinha: o motor nao espera o Hermes abrir sessao.
+
+- O gestor grava os parametros do dispatch no proprio `create` da dependente com `--auto-dispatch` e os mesmos flags do `dispatch` (`--mechanical`, `--model`, `--context`, `--require-path`, `--executor`, `--profile`). Exemplo: `python -I -B scripts/fabrica.py create --requirement 'Usar o modulo X no painel' --criterion 'c1|Suite passa|test' --depends-on TASK_ID_DA_BASE --auto-dispatch --mechanical --context dashboard/x.py`. Os flags sem `--auto-dispatch` sao recusados. Validacao igual a do `dispatch`; token nunca e gravado, por isso security nao aceita `--auto-dispatch`. Os parametros ficam na tabela `auto_dispatch_params` (aditiva; tarefas antigas seguem sem despacho automatico).
+- Gatilho: logo depois da aprovacao (`owner_decision` com sucesso em `dashboard/painel_acoes.py`), `dashboard/auto_dispatch.py` procura as dependentes daquela tarefa que ficaram admissiveis e nunca tiveram Attempt, admite com `task_admission.admit` (capacidade `max_parallel=1`) e chama o dispatch nao bloqueante do painel (`wait` 0: mesma `_lock`, mesmo bastao da GPU, mesma idempotencia).
+- Varredor de seguranca: uma thread do proprio painel repete a avaliacao a cada 180 s (gatilho perdido com o painel reiniciado, vaga cheia, modo jogo, espera do motor com `next_retry_at` vencido). Nenhum servico novo.
+- Nunca despacha: com o modo jogo ligado (`modo-jogo.json` do guardiao), com uma suite de check rodando, com o bastao da GPU ocupado (rota local), sem vaga de admissao, nem tarefa que ja teve Attempt ou dispatch em curso. Gatilho e varredor repetidos nao abrem um segundo Attempt.
+- Sem parametros gravados o motor nao inventa nada: registra "liberada, aguardando gestor" e o gestor admite e despacha como sempre.
+- O evento mais recente de cada tarefa (`dispatched`, `awaiting_gestor`, `modo_jogo`, `capacity`, `check_busy`, `gpu_busy`, `wait`, `refused`) aparece em `status` (`auto_dispatch`, e na `message` de uma tarefa `ready`), em `plan` (`auto_dispatch`), no cartao e no drawer do painel ("despachada automaticamente apos sua aprovacao") e no retorno da propria aprovacao.
+- Dicas `next` do `status` para dependente com `--auto-dispatch` e sem Attempt: em espera, "aguardando <dep> (falta: gate | aprovacao do dono); sai sozinha"; liberada, "sera despachada automaticamente (varredor a cada 180 s)"; em `waiting_retry`, o varredor tenta de novo sozinho. So "liberada, aguardando gestor" (sem parametros ou dispatch automatico recusado) pede admit e dispatch.
+- O gestor so acompanha: `status --task ID` a cada poucos minutos. Nao rode `admit` nem `dispatch` de uma dependente com `--auto-dispatch` (se rodar, o motor devolve `already_dispatched` sem gastar tentativa). Reparo depois do primeiro Attempt continua com o gestor.
 
 ## Decisoes do gate
 

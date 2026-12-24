@@ -78,11 +78,26 @@ def _digest(data):
     return {'algorithm': 'sha256', 'value': hashlib.sha256(data).hexdigest()}
 
 
+HEAD_LIMIT = 2 * 1024  # inicio guardado da saida (comando, import, primeiro erro); o resto e a cauda
+_CUT_MARK = b'\n[... meio da saida omitido ...]\n'
+
+
 def redact(value):
-    """Mask secret-looking values, then keep only the final 8 KiB."""
-    masked = _mask(value[-4 * OUTPUT_LIMIT:])
-    data = masked.encode('utf-8', 'replace')[-OUTPUT_LIMIT:]
-    return data.decode('utf-8', 'ignore')
+    """Mask secret-looking values, then keep at most OUTPUT_LIMIT bytes: the first HEAD_LIMIT and the end.
+
+    Masking runs before any cut, over windows far larger than what is kept, so a secret split by a cut
+    is already '[REDACTED]' (or lies outside the window, far from the kept bytes)."""
+    window = 4 * OUTPUT_LIMIT
+    if len(value) <= 2 * window:
+        head = tail = _mask(value).encode('utf-8', 'replace')
+        if len(head) <= OUTPUT_LIMIT:
+            return head.decode('utf-8', 'ignore')
+    else:
+        head = _mask(value[:window]).encode('utf-8', 'replace')
+        tail = _mask(value[-window:]).encode('utf-8', 'replace')
+    head = head[:HEAD_LIMIT]
+    tail = tail[-(OUTPUT_LIMIT - len(head) - len(_CUT_MARK)):]
+    return head.decode('utf-8', 'ignore') + _CUT_MARK.decode('ascii') + tail.decode('utf-8', 'ignore')
 
 
 def _objects(store, conn, what, **match):
@@ -332,7 +347,7 @@ def _read_marker(path, nonce):
     """Resultado do runner do dono, ou (None, motivo) se o arquivo faltar, nao bater o nonce ou vier torto."""
     try:
         with open(path, 'rb') as f:
-            data = json.loads(f.read(4096).decode('utf-8'))
+            data = json.loads(f.read(1 << 16).decode('utf-8'))  # o marcador traz a lista limitada de problemas
     except FileNotFoundError:
         return None, 'marcador do runner ausente (processo saiu antes do fim: os._exit/sys.exit/sinal?)'
     except (OSError, ValueError):
@@ -343,7 +358,10 @@ def _read_marker(path, nonce):
         return None, 'marcador do runner com nonce errado'
     if not all(type(data.get(k)) is int and data[k] >= 0 for k in keys):
         return None, 'marcador do runner incompleto'
-    return {k: data[k] for k in keys}, ''
+    counts = {k: data[k] for k in keys}
+    flaky = data.get('intermittent', 0)  # --jobs: testes que falharam e passaram na repeticao do lote
+    counts['intermittent'] = flaky if type(flaky) is int and flaky >= 0 else 0
+    return counts, ''
 
 
 def run_owned_tests(python, spec, cwd, timeout, jobs=1):
@@ -371,9 +389,11 @@ def owned_verdict(code, counts, why, need_tests=True):
         return False, '[runner do dono] FALHA: %s; codigo %s' % (why, code)
     ok = (code == 0 and counts['failures'] == 0 and counts['errors'] == 0
           and counts['unexpected_successes'] == 0 and (counts['ran'] >= 1 or not need_tests))
-    return ok, ('[runner do dono] %s: ran=%d failures=%d errors=%d skipped=%d; codigo %s'
+    flaky = counts.get('intermittent', 0)
+    return ok, ('[runner do dono] %s: ran=%d failures=%d errors=%d skipped=%d; codigo %s%s'
                 % ('OK' if ok else 'FALHA', counts['ran'], counts['failures'], counts['errors'],
-                   counts['skipped'], code))
+                   counts['skipped'], code,
+                   '; intermitente: %d teste(s) (passou na repeticao)' % flaky if flaky else ''))
 
 
 def _evidence_base(attempt, deliverable, aux, kind, criterion_ids, result, ident):

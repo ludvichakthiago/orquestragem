@@ -30,7 +30,7 @@ import uuid
 
 try:
     from . import (controle, contract_runtime, quality_gate, gate_checks, roles, attempt_dispatch,
-                   resource_policy, gate_signing, worktrees)
+                   resource_policy, gate_signing, worktrees, auto_dispatch)
     from .contracts import ContractError, same_actor
 except ImportError:
     import controle
@@ -42,6 +42,7 @@ except ImportError:
     import resource_policy
     import gate_signing
     import worktrees
+    import auto_dispatch
     from contracts import ContractError, same_actor
 
 OWNER = 'dono-painel'          # actor_id of every owner Approval; reserved in contracts/agent_registry
@@ -538,6 +539,7 @@ def detail(project_name, task_ref):
                            'actor': a['actor_id'], 'at': a['created_at']} for a in approvals],
             'actions': allowed(s, catalog, task, verdict, conn),
         }
+    result['auto_dispatch'] = auto_dispatch.view(s, tid)
     return result
 
 
@@ -647,6 +649,10 @@ def execute(binding, nonce):
         resource_policy.release(s, attempt_id)
     if cleanup:
         result['cleanup_pending'] = remove_worktrees(s, folder, tid, cleanup)
+    if action == 'aprovar' and task['state'] == 'completed' and task['delivery_decision'] in ('approved',
+                                                                                             'not_applicable'):
+        # decisao do dono 24/12: a dependente liberada por esta aprovacao vai sozinha (auto_dispatch)
+        result['auto_dispatch'] = auto_dispatch.after_approval(folder, project_id, tid)
     return result
 
 

@@ -39,9 +39,7 @@ ESCAPE = 'diff --git a/../evil.py b/../evil.py\n--- /dev/null\n+++ b/../evil.py\
 DOTGIT = 'diff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n'
 
 
-def git(cwd, *args):
-    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=str(cwd),
-                          check=True, capture_output=True, text=True).stdout
+from git_teste import git  # noqa: E402 (repete uma vez falha passageira e mostra o stderr)
 
 
 class Ollama:

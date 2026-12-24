@@ -43,3 +43,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Projects\orquestragem\scr
 ```
 
 `-Restaurar` guarda o estado atual em `pre-restauro-<data-hora>` e no `git stash`, volta ao HEAD salvo, reaplica o diff e os módulos. As dependências do venv não são revertidas. Códigos de saída: 0 ok, 2 recusado, 3 update falhou ou ainda em andamento, 4 patches ausentes ou em conflito, 5 backup inválido. Teste: `powershell -NoProfile -File tests\test_reparar_hermes.ps1`.
+
+### Sem rodar à mão: o guardião roda o reparo quando o Orca fecha
+
+O chat do assistente vive dentro do Orca, então o dono não consegue rodar o script com o Orca fechado. Em vez disso, agende:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Projects\orquestragem\scripts\orca_ciclo.ps1 -AgendarReparoHermes            # reparo real
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Projects\orquestragem\scripts\orca_ciclo.ps1 -AgendarReparoHermes -DryRunReparo  # só o plano
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Projects\orquestragem\scripts\orca_ciclo.ps1 -InstalarAtalhos -AtalhoReparo      # atalho "Reparar Hermes ao fechar o Orca"
+```
+
+Isso grava `%LOCALAPPDATA%\hermes\state\orquestragem\reparo-hermes-pendente.json`. Na próxima vez que o Orca fechar (o Orca de verdade, não o modo jogo), o guardião para tudo e roda o `reparar_hermes.ps1` uma vez, oculto e em prioridade BelowNormal. Ao terminar, mostra uma caixa de aviso. Se der certo, o pedido é apagado. Se falhar, ele vira `reparo-hermes-falhou.json` (com motivo e código) e o guardião não tenta de novo sozinho. Detalhes, arquivos de estado e logs: `docs/orca-ciclo-de-vida.md`, seção "Reparo do Hermes agendado".

@@ -36,6 +36,8 @@ import controle
 import contract_runtime
 import fabrica_status
 import painel_acoes
+import peer_identity
+import auto_dispatch
 import saude
 from contracts import ContractError
 
@@ -51,6 +53,47 @@ if not ORCA and os.environ.get("LOCALAPPDATA"):
         ORCA = str(bundled)
 NVIDIA = shutil.which("nvidia-smi")
 WORKERS = ThreadPoolExecutor(max_workers=6)
+AGENT_ID = re.compile(r"[A-Za-z0-9._ -]{1,64}")
+BEARER = re.compile(r"Bearer ([A-Za-z0-9_-]{16,256})")
+
+
+def peer_check_enabled():
+    """ORQUESTRAGEM_PEER_CHECK=1 turns on the caller identity check (default off: nothing changes)."""
+    return os.environ.get("ORQUESTRAGEM_PEER_CHECK") == "1"
+
+
+# Remote read-only mode (docs/painel-remoto-tailscale.md). `tailscale serve` proxies the tailnet HTTPS
+# name to 127.0.0.1:8765 keeping Host. A remote Host never becomes the owner: no cookie, no POST.
+REMOTE_FILE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "hermes/state/orquestragem/painel-remoto.json"
+HOSTNAME = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+TAILNET_LOGIN = re.compile(r"[^\s,;]{1,254}")
+# Serve removes client copies of these and fills them for tailnet users (none for tagged devices).
+TAILSCALE_HEADERS = ("Tailscale-User-Login", "Tailscale-User-Name", "Tailscale-User-Profile-Pic",
+                     "Tailscale-App-Capabilities")
+FORWARD_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded")
+REMOTE_PAGES = ("/", "/dashboard.html")
+REMOTE_READS = ("/api/health", "/api/status", "/api/overview", "/api/fabrica", "/api/fabrica/tarefa")
+
+
+def remote_config():
+    """(allowed hosts, required tailnet login or None). Env wins over the file; invalid = empty."""
+    hosts, login = os.environ.get("ORQUESTRAGEM_REMOTE_HOSTS"), os.environ.get("ORQUESTRAGEM_REMOTE_LOGIN")
+    if hosts is None:
+        try:
+            data = json.loads(REMOTE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        data = data if isinstance(data, dict) else {}
+        hosts = data.get("hosts") if isinstance(data.get("hosts"), list) else []
+        if login is None and isinstance(data.get("owner_login"), str):
+            login = data["owner_login"]
+    else:
+        hosts = hosts.split(",")
+    allowed = frozenset(h.strip().casefold() for h in hosts
+                        if isinstance(h, str) and HOSTNAME.fullmatch(h.strip().casefold())
+                        and not h.strip().casefold().endswith("localhost"))
+    login = login.strip() if isinstance(login, str) and TAILNET_LOGIN.fullmatch(login.strip()) else None
+    return allowed, login
 
 
 
@@ -383,13 +426,132 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.send_json({"error": "Fábrica indisponível."}, 503)
 
+    def principal(self):
+        """'owner' when the peer process runs under the panel's Windows account, else 'other'.
+
+        One TCP connection has one peer, so the answer is cached per connection. Fail closed."""
+        if getattr(self, "_principal", None) is None:
+            try:
+                self._principal = "owner" if peer_identity.is_owner(self.connection) else "other"
+            except Exception:
+                self._principal = "other"
+        return self._principal
+
+    def agent_credentials(self):
+        """(agent_id, token) from X-Orq-Agente + Authorization: Bearer; False if malformed; None if absent."""
+        names, auth = self.headers.get_all("X-Orq-Agente", []), self.headers.get_all("Authorization", [])
+        if not names and not auth:
+            return None
+        match = BEARER.fullmatch(auth[0]) if len(auth) == 1 else None
+        if len(names) != 1 or not AGENT_ID.fullmatch(names[0]) or not match:
+            return False
+        return names[0], match.group(1)
+
+    def agent_action(self, credentials):
+        """Remote agent API: only /api/control, authenticated by the registry, matrix in controle."""
+        if (not credentials or self.path != "/api/control" or not self.local_request(post=True)
+                or self.headers.get_all("X-Painel") != ["1"] or "Transfer-Encoding" in self.headers
+                or len(self.headers.get_all("Content-Length", [])) != 1
+                or self.headers.get_content_type() != "application/json"):
+            return self.send_json({"error": "forbidden"}, 403)
+        try:
+            self.connection.settimeout(190)
+            n = int(self.headers["Content-Length"])
+            if not 0 < n <= 18000:
+                return self.send_json({"error": "Tamanho não permitido."}, 413)
+            payload = self.rfile.read(n)
+            if len(payload) != n:
+                raise ValueError()
+            req = json.loads(payload)
+            if not isinstance(req, dict):
+                raise ValueError()
+            return self.send_json(controle.agent_control(req, *credentials))
+        except controle.AgentRefused as exc:
+            return self.send_json({"error": str(exc)}, 403)
+        except ContractError as exc:
+            return self.send_json({"error": "motor: " + str(exc)[:300]}, 400)
+        except ValueError as exc:
+            msg = str(exc) if type(exc) is ValueError and str(exc).startswith(
+                ("Projeto ", "Tarefa ", "Tentativa ", "Campo ", "Operação ", "Aguarde ", "Já há ")) else "Dados inválidos."
+            return self.send_json({"error": msg}, 400)
+        except Exception:
+            return self.send_json({"error": "Serviço local indisponível."}, 503)
+
     def local_request(self, post=False):
         origins = self.headers.get_all("Origin", [])
         return (self.headers.get_all("Host") == [ADDRESS]
                 and (origins == [ORIGIN] or (not post and not origins))
                 and self.headers.get("Sec-Fetch-Site") in (None, "none", "same-origin"))
 
+    def remote_kind(self):
+        """None: not remote, the local rules apply unchanged. 'deny': remote or proxied but not allowed.
+        'read': allowed remote host, read-only. Never returns anything that grants owner rights."""
+        identity = any(name in self.headers for name in TAILSCALE_HEADERS)
+        hosts_seen = self.headers.get_all("Host", [])
+        if hosts_seen == [ADDRESS] and not identity:
+            # With remote mode on, a proxied request claiming the local Host is not the owner either.
+            if any(name in self.headers for name in FORWARD_HEADERS) and remote_config()[0]:
+                return "deny"
+            return None
+        if identity and not hosts_seen:
+            return "deny"
+        allowed, login = remote_config()
+        host = hosts_seen[0].casefold().removesuffix(":443") if len(hosts_seen) == 1 else ""
+        if host not in allowed:
+            # Unknown Host without Tailscale headers: the local guard refuses it as before.
+            return "deny" if identity else None
+        users = self.headers.get_all("Tailscale-User-Login", [])
+        origins = self.headers.get_all("Origin", [])
+        if ((login and (len(users) != 1 or users[0].casefold() != login.casefold()))
+                or origins not in ([], ["https://" + host])
+                or self.headers.get("Sec-Fetch-Site") not in (None, "none", "same-origin")):
+            return "deny"
+        if peer_check_enabled():
+            try:
+                if not peer_identity.is_tailscaled(self.connection):
+                    return "deny"
+            except Exception:
+                return "deny"
+        return "read"
+
+    def remote_get(self):
+        """Read-only view for an allowed remote host: page without session cookie and read endpoints."""
+        path = self.path.split("?", 1)[0]
+        if self.path in REMOTE_PAGES:
+            page = (ROOT / "dashboard.html").read_bytes().replace(b"<html ", b'<html data-remoto="1" ', 1)
+            return self.respond(page, "text/html; charset=utf-8", 200)
+        if path not in REMOTE_READS:
+            return self.send_json({"error": "Somente leitura (remoto)."}, 403 if path.startswith("/api/") else 404)
+        if path == "/api/health":
+            return self.send_json(saude.snapshot())
+        if path == "/api/status":
+            try:
+                status = SNAPSHOT.read()
+            except Exception:
+                return self.send_json({"error": "Status indisponível."}, 503)
+            # The GitHub device flow (code, link) belongs to the PC; the remote view never sees it.
+            return self.send_json(dict(status, loginFlow={}, remote=True))
+        if path == "/api/overview":
+            try:
+                full = controle.overview()
+                return self.send_json({key: full.get(key) for key in ("metrics", "usage", "projects", "installed")})
+            except Exception:
+                return self.send_json({"error": "Serviço local indisponível."}, 503)
+        if path == "/api/fabrica":
+            return self.send_fabrica()
+        return self.send_fabrica_task()
+
     def do_GET(self):
+        kind = self.remote_kind()
+        if kind == "deny":
+            return self.send_json({"error": "forbidden"}, 403)
+        if kind == "read":
+            return self.remote_get()
+        if peer_check_enabled() and self.principal() != "owner":
+            # Another account or unknown peer: health only. No page, no session cookie, no status.
+            if self.path == "/api/health" and self.local_request():
+                return self.send_json(saude.snapshot())
+            return self.send_json({"error": "forbidden"}, 403)
         navigation = (self.path in ("/", "/dashboard.html")
                       and self.headers.get_all("Host") == [ADDRESS]
                       and self.headers.get("Sec-Fetch-Mode") == "navigate"
@@ -421,6 +583,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "not_found"}, 404)
 
     def do_POST(self):
+        if self.remote_kind() is not None:
+            # Remote is read-only: no owner action, control, vision, login or agent API.
+            return self.send_json({"error": "Somente leitura (remoto)."}, 403)
+        if peer_check_enabled():
+            credentials = self.agent_credentials()
+            if credentials is not None or self.principal() != "owner":
+                return self.agent_action(credentials)
         if self.path in painel_acoes.POST_PATHS:
             return self.owner_action()
         if self.path in ("/api/control", "/api/vision"):
@@ -490,6 +659,7 @@ if __name__ == "__main__":
             metricas = controle.metricas
             metricas._cpu()
             WORKERS.submit(SNAPSHOT.refresh)  # warm the probes before the first poll
+            auto_dispatch.start_sweeper()  # varredor do despacho automatico da dependente liberada
             print(f"Painel em {ORIGIN}/  |  Ctrl+C encerra o servidor.", flush=True)
             if "--abrir" in sys.argv:
                 webbrowser.open(ORIGIN + "/")

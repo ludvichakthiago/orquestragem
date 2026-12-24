@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,9 +27,7 @@ HERMES = {'agent': 'hermes', 'model': 'qwen3.8:27b'}
 DIGEST = {'algorithm': 'sha256', 'value': 'e' * 64}
 
 
-def git(cwd, *args):
-    subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=str(cwd),
-                   check=True, capture_output=True, text=True)
+from git_teste import git  # noqa: E402 (repete uma vez falha passageira e mostra o stderr)
 
 
 class FabricaStatusTests(unittest.TestCase):

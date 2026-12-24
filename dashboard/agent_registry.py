@@ -6,6 +6,7 @@ the agent for a short time.
 """
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+import gc
 import hashlib
 import hmac
 import json
@@ -20,7 +21,8 @@ except ImportError:
     from contracts import ContractError, actor_key, RESERVED_ACTORS
     import roles as roles_
 
-ROLES = frozenset({'executor', 'reviewer', 'approver'})
+# gestor and checker are used by the remote agent API (controle.agent_control); approver stays owner-side.
+ROLES = frozenset({'executor', 'reviewer', 'approver', 'gestor', 'checker'})
 MAX_FAILURES = 5
 LOCK_SECONDS = 60
 GENERIC = 'invalid agent credentials'
@@ -58,7 +60,12 @@ def _ensure(conn):
 
 
 def _hash(token, salt):
-    return hashlib.scrypt(token.encode('utf-8'), salt=salt, n=2 ** 14, r=8, p=1)
+    data = token.encode('utf-8')
+    try:
+        return hashlib.scrypt(data, salt=salt, n=2 ** 14, r=8, p=1)
+    except MemoryError:  # os 16 MiB do scrypt sob pressao de memoria: libera o que der e tenta uma vez
+        gc.collect()
+        return hashlib.scrypt(data, salt=salt, n=2 ** 14, r=8, p=1)
 
 
 def _key(agent_id):
@@ -70,7 +77,7 @@ def _key(agent_id):
 def _roles(roles):
     if (type(roles) not in (list, tuple, set, frozenset) or not roles
             or any(type(r) is not str or r not in ROLES for r in roles)):
-        raise ContractError('roles must be a non-empty subset of executor/reviewer/approver')
+        raise ContractError('roles must be a non-empty subset of ' + '/'.join(sorted(ROLES)))
     return sorted(set(roles))
 
 
@@ -119,7 +126,7 @@ def set_family(store, agent_id, family_, *, conn=None):
 
 
 def _check(c, key, token, role, moment):
-    """Return (ok, state_changed)."""
+    """Return (ok, state_changed). role may be a str or a frozenset of acceptable roles."""
     row = c.execute('SELECT roles, salt, token_hash, disabled, failures, locked_until '
                     'FROM contract_agents WHERE agent_id=?', (key,)).fetchone()
     if row is None:
@@ -131,7 +138,7 @@ def _check(c, key, token, role, moment):
     if locked:  # lock expired: fresh budget
         failures = 0
     good = (type(token) is str and hmac.compare_digest(_hash(token, bytes(salt)), bytes(digest))
-            and not disabled and role in json.loads(roles))
+            and not disabled and _held(json.loads(roles), role))
     if good:
         c.execute('UPDATE contract_agents SET failures=0, locked_until=NULL WHERE agent_id=?', (key,))
         return True, True
@@ -142,6 +149,10 @@ def _check(c, key, token, role, moment):
     c.execute('UPDATE contract_agents SET failures=?, locked_until=? WHERE agent_id=?',
               (failures, until, key))
     return False, True
+
+
+def _held(held, wanted):
+    return bool(set(held) & wanted) if isinstance(wanted, frozenset) else wanted in held
 
 
 def authenticate(store, agent_id, token, role, *, now=None, conn=None):
@@ -160,6 +171,28 @@ def authenticate(store, agent_id, token, role, *, now=None, conn=None):
     if not ok:
         raise ContractError(GENERIC)
     return key
+
+
+def authenticate_any(store, agent_id, token, roles, *, now=None, conn=None):
+    """Authenticate once and return (agent_id, held) where held is the sorted subset of `roles`
+    the agent holds. Same generic error, lockout and failure counter as authenticate()."""
+    moment = _now(now)
+    if (type(roles) not in (list, tuple, set, frozenset) or not roles
+            or any(type(r) is not str or r not in ROLES for r in roles)):
+        raise ContractError(GENERIC)
+    wanted = frozenset(roles)
+    try:
+        key = _key(agent_id)
+    except ContractError:
+        raise ContractError(GENERIC) from None
+    with _scope(store, conn) as c:
+        _ensure(c)
+        ok, _ = _check(c, key, token, wanted, moment)
+        held = (sorted(wanted & set(json.loads(c.execute('SELECT roles FROM contract_agents WHERE agent_id=?',
+                                                         (key,)).fetchone()[0]))) if ok else [])
+    if not ok:
+        raise ContractError(GENERIC)
+    return key, held
 
 
 def _existing(c, key):

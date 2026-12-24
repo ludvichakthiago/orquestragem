@@ -63,6 +63,14 @@ if ((Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $t0 -Agora $t0.AddSec
 if (-not (Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $t0 -Agora $t0.AddSeconds(45) -BackoffSegundos 45).reiniciar) { throw 'Pos backoff' }
 if ((Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $null -Agora $t0 -Tentativas 10 -MaxTentativas 10).reiniciar) { throw 'Limite' }
 $script:n += 5
+# Limite com resfriamento: antes do prazo segue parado; depois abre nova rodada.
+$r = Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $t0 -Agora $t0.AddSeconds(1799) -Tentativas 10 -MaxTentativas 10 -LimiteEm $t0 -ResfriamentoSegundos 1800
+if ($r.reiniciar -or $r.novaRodada) { throw 'Resfriamento ainda nao venceu' }
+$r = Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $t0 -Agora $t0.AddSeconds(1800) -Tentativas 10 -MaxTentativas 10 -LimiteEm $t0 -ResfriamentoSegundos 1800
+if (-not $r.reiniciar -or -not $r.novaRodada) { throw "Resfriamento vencido deveria abrir nova rodada: $($r.motivo)" }
+if ((Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $t0 -Agora $t0.AddDays(1) -Tentativas 10 -MaxTentativas 10).reiniciar) { throw 'Sem LimiteEm o limite segura' }
+if ((Get-ReinicioDecisao -Saudavel $false -UltimaTentativa $null -Agora $t0).novaRodada) { throw 'Reinicio comum nao e nova rodada' }
+$script:n += 4
 $wslTxt = "  NAME            STATE           VERSION`r`n* Ubuntu-24.04    Stopped         2`r`n  Outra    Running 2"
 if (-not (Test-DistroParadaTexto $wslTxt 'Ubuntu-24.04')) { throw 'Distro parada' }
 if (Test-DistroParadaTexto $wslTxt 'Outra') { throw 'Distro rodando' }
@@ -83,6 +91,7 @@ $script:n += 6
 
 # Invoke-CicloSaude com mocks: sem processos reais, estado em pasta temporaria.
 $EstadoDir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-saude-" + [guid]::NewGuid().ToString('N'))
+$script:TestGatewayVivoReal = ${function:Test-GatewayVivo}; $script:GetGatewayEstadoProcessoReal = ${function:Get-GatewayEstadoProcesso}; $script:InvokeCicloSaudeReal = ${function:Invoke-CicloSaude}; $script:StartReparoReal = ${function:Start-ReparoHermes}; $script:InvokeCicloPassoReal = ${function:Invoke-CicloPasso}
 $script:mon = $true; $script:pai = $true; $script:wslParado = $false; $script:subidos = @()
 function Test-MonitorVivo { $script:mon }
 function Test-PainelVivo { $script:pai }
@@ -137,8 +146,36 @@ try {
     $script:gw = $true
     Invoke-CicloSaude -Agora $t0.AddSeconds(500) | Out-Null
     if ($script:subidos.Count -ne 2 -or $script:Saude['gateway'].tentativas -ne 0) { throw 'Gateway saudavel deve zerar tentativas' }
+    $logS = Get-Content -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Raw
+    if ($logS -notmatch ' reinicio reiniciando monitor \(tentativa 1/10\)' -or $logS -notmatch ' reinicio reiniciando gateway \(tentativa 2/10\)') { throw "Reinicios fora do guardiao.log: $logS" }
+    if ($logS -notmatch ' saude gateway saudavel apos 2 tentativa') { throw 'Volta do gateway fora do log' }
+
+    # Limite: 10 tentativas falham, AVISO uma vez no log; resfriamento de 30 min abre nova rodada.
+    Remove-Item (Join-Path $EstadoDir 'guardiao.log')
+    $script:gw = $false; $script:subidos = @(); $script:Saude = @{}
+    $tl = $t0.AddHours(1)
+    for ($k = 0; $k -lt 14; $k++) { Invoke-CicloSaude -Agora $tl.AddSeconds(46 * $k) | Out-Null }
+    if ($script:subidos.Count -ne 10) { throw "Limite de 10 tentativas: $($script:subidos.Count)" }
+    $logS = @(Get-Content -LiteralPath (Join-Path $EstadoDir 'guardiao.log'))
+    $avisos = @($logS | Where-Object { $_ -match ' aviso AVISO: gateway sem reinicio: limite de tentativas atingido \(10\)' })
+    if ($avisos.Count -ne 1) { throw "AVISO do limite no log: $($avisos.Count)" }
+    $lim = $script:Saude['gateway'].limiteEm
+    if ($null -eq $lim) { throw 'Instante do limite nao registrado' }
+    Invoke-CicloSaude -Agora $lim.AddSeconds(1799) | Out-Null
+    if ($script:subidos.Count -ne 10) { throw 'Resfriamento desrespeitado' }
+    Invoke-CicloSaude -Agora $lim.AddSeconds(1800) | Out-Null
+    if ($script:subidos.Count -ne 11 -or $script:Saude['gateway'].tentativas -ne 1) { throw "Nova rodada apos resfriamento: $($script:subidos.Count) $($script:Saude['gateway'].tentativas)" }
+    if (-not (Select-String -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Pattern ' saude gateway: nova rodada de tentativas apos resfriamento de 30 min' -Quiet)) { throw 'Nova rodada fora do log' }
+    if (-not (Select-String -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Pattern 'reiniciando gateway \(tentativa 1/10\)' -Quiet)) { throw 'Tentativa 1 da nova rodada fora do log' }
+    # Falha ao subir vai para o log, mascarada.
+    function Start-Gateway { throw 'ensure falhou token=abc999' }
+    Invoke-CicloSaude -Agora $lim.AddSeconds(1900) | Out-Null
+    $logS = Get-Content -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Raw
+    if ($logS -notmatch ' falha Falha ao reiniciar gateway: ensure falhou token=\*\*\*' -or $logS -match 'abc999') { throw "Falha no log: $logS" }
+    function Start-Gateway { $script:subidos += 'gateway'; $null }
+    $script:gw = $true
 } finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
-$script:n += 13
+$script:n += 23
 
 # Gateway Hermes: so o 'gateway run' do runtime Hermes conta.
 $hh = 'C:\Users\x\AppData\Local\hermes'
@@ -249,8 +286,65 @@ try {
     $script:acoes = @(); $script:orca = $false
     Invoke-Voltas $st 240 270
     if (($script:acoes -join ',') -ne 'stop') { throw "Orca fechado deveria parar: $($script:acoes -join ',')" }
+    # Orca reaberto com o gateway no limite: nova rodada imediata, anotada no guardiao.log.
+    $script:Saude = @{ gateway = @{ ultima = $t0; tentativas = 10; avisou = $true; limiteEm = $t0 }; painel = @{ ultima = $null; tentativas = 0 } }
+    $script:orca = $true; Invoke-Voltas $st 275 275
+    if ($script:Saude.Count -ne 0) { throw 'Reabrir o Orca deveria zerar as tentativas' }
+    if (-not (Select-String -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Pattern ' saude nova rodada de tentativas \(orca reaberto ou modo jogo desligado\): gateway$' -Quiet)) { throw 'Nova rodada da reabertura fora do log' }
+    # Modo jogo desligado com o Orca aberto tambem abre nova rodada; aberto -> aberto nao zera.
+    $script:Saude = @{ gateway = @{ tentativas = 10; avisou = $true; limiteEm = $t0 } }
+    Invoke-Voltas $st 280 280
+    if ($script:Saude['gateway'].tentativas -ne 10) { throw 'Orca seguindo aberto nao zera' }
+    $Forcar = $false; Invoke-ModoJogo; Invoke-Voltas $st 285 285; Invoke-SairModoJogo; Invoke-Voltas $st 290 290
+    if ($script:Saude.Count -ne 0) { throw 'Sair do modo jogo deveria zerar as tentativas' }
+    $lj = Get-Content -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Raw
+    if ($lj -notmatch ' modo-jogo modo jogo ligado' -or $lj -notmatch ' modo-jogo modo jogo desligado') { throw 'Modo jogo fora do guardiao.log' }
+    if ($lj -notmatch ' aviso AVISO: tarefa do motor em execucao') { throw 'AVISO da tarefa do motor fora do guardiao.log' }
 } finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
-$script:n += 10
+$script:n += 16
+
+# Gateway vivo pelo gateway_state.json (CommandLine ilegivel): logica pura.
+$hh2 = 'C:\Users\x\AppData\Local\hermes'
+$agoraG = [datetime]'2026-12-24T15:08:30-03:00'
+$estG = [pscustomobject]@{ pid = 231672; kind = 'hermes-gateway'; gateway_state = 'running'; hermes_home = 'c:\users\x\appdata\local\hermes'; start_time = 179813566264; updated_at = '2026-12-24T18:07:57.021734+00:00' }
+$procG = @{ Name = 'python'; InicioCentis = 179813566300 }
+if (-not (Test-GatewayEstadoValido $estG $procG $agoraG $hh2)) { throw 'Estado valido do gateway' }
+if (-not (Test-GatewayEstadoValido $estG @{ Name = 'pythonw.exe'; InicioCentis = $null } $agoraG $hh2)) { throw 'Inicio ilegivel com heartbeat recente vale' }
+if (Test-GatewayEstadoValido $estG @{ Name = 'python'; InicioCentis = 179813566264 + 500 } $agoraG $hh2) { throw 'PID reutilizado (inicio diferente)' }
+if (Test-GatewayEstadoValido $estG @{ Name = 'notepad'; InicioCentis = $null } $agoraG $hh2) { throw 'Processo que nao e python' }
+if (Test-GatewayEstadoValido $estG $null $agoraG $hh2) { throw 'PID morto' }
+if (Test-GatewayEstadoValido $estG $procG $agoraG.AddMinutes(3) $hh2) { throw 'Heartbeat velho' }
+if (Test-GatewayEstadoValido $estG $procG $agoraG 'C:\outro\hermes') { throw 'Outro HermesHome' }
+$estP = $estG.PSObject.Copy(); $estP.gateway_state = 'stopped'
+if (Test-GatewayEstadoValido $estP $procG $agoraG $hh2) { throw 'Gateway parado' }
+$estP = $estG.PSObject.Copy(); $estP.updated_at = 'lixo'
+if (Test-GatewayEstadoValido $estP $procG $agoraG $hh2) { throw 'updated_at ilegivel' }
+$script:n += 9
+
+# Test-GatewayVivo real: sem processo visivel pela linha de comando, o gateway_state.json decide.
+$hhTmp = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-hh-" + [guid]::NewGuid().ToString('N'))
+$hhAntes = $script:HermesHome; $script:HermesHome = $hhTmp
+New-Item -ItemType Directory -Path $hhTmp | Out-Null
+function Get-GatewayProcessos { @() }
+$script:gwProc = $null; $script:gwProcPid = 0
+function Get-GatewayEstadoProcesso { param([int] $ProcessId) $script:gwProcPid = $ProcessId; $script:gwProc }
+try {
+    if (& $script:TestGatewayVivoReal) { throw 'Sem arquivo e sem processo nao ha gateway' }
+    $agoraU = (Get-Date).ToUniversalTime().ToString('o')
+    Write-Sem-Bom -Caminho (Join-Path $hhTmp 'gateway_state.json') -Texto ('{"pid":4242,"kind":"hermes-gateway","gateway_state":"running","hermes_home":"' + ($hhTmp -replace '\\', '\\') + '","start_time":100,"updated_at":"' + $agoraU + '"}')
+    $script:gwProc = @{ Name = 'python'; InicioCentis = 150 }
+    if (-not (& $script:TestGatewayVivoReal) -or $script:gwProcPid -ne 4242) { throw 'gateway_state.json valido deveria contar como vivo' }
+    $script:gwProc = $null
+    if (& $script:TestGatewayVivoReal) { throw 'PID do arquivo morto nao conta' }
+    Write-Sem-Bom -Caminho (Join-Path $hhTmp 'gateway_state.json') -Texto '{corrompido'
+    if (& $script:TestGatewayVivoReal) { throw 'Arquivo corrompido nao conta' }
+} finally { $script:HermesHome = $hhAntes; Remove-Item -LiteralPath $hhTmp -Recurse -ErrorAction SilentlyContinue }
+# Leitura do processo: nome e inicio em centissegundos (mesma escala do start_time do Hermes).
+$eu = & $script:GetGatewayEstadoProcessoReal -ProcessId $PID
+$esperado = [long][Math]::Floor(([DateTimeOffset](Get-Process -Id $PID).StartTime).ToUnixTimeMilliseconds() / 10)
+if ($eu.Name -ne 'powershell' -or [Math]::Abs($eu.InicioCentis - $esperado) -gt 1) { throw "Processo do estado: $($eu.Name) $($eu.InicioCentis) vs $esperado" }
+if ($null -ne (& $script:GetGatewayEstadoProcessoReal -ProcessId 999999991)) { throw 'PID inexistente' }
+$script:n += 6
 
 # Atalhos reais numa pasta temporaria (nunca na Area de Trabalho durante o teste).
 $dirAt = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-atalhos-" + [guid]::NewGuid().ToString('N'))
@@ -343,6 +437,119 @@ try {
     if ((Get-Content $logF -Tail 1) -notmatch 'fim normal') { throw 'Mutex nao foi liberado apos a excecao' }
 } finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue; $MaxIteracoes = 0 }
 $script:n += 10
+
+# Reparo do Hermes agendado: decisao pura.
+if ((Get-ReparoAcao -Pendente $true -Andamento $false -AndamentoVivo $false -OrcaFechado $true -CicloParado $true -GatewayVivo $false) -ne 'Lancar') { throw 'Pedido com tudo parado lanca' }
+if ((Get-ReparoAcao -Pendente $true -Andamento $false -AndamentoVivo $false -OrcaFechado $false -CicloParado $true -GatewayVivo $false) -ne 'Nada') { throw 'Orca aberto (ou modo jogo) nao lanca' }
+if ((Get-ReparoAcao -Pendente $true -Andamento $false -AndamentoVivo $false -OrcaFechado $true -CicloParado $false -GatewayVivo $false) -ne 'Nada') { throw 'Ciclo ativo nao lanca' }
+if ((Get-ReparoAcao -Pendente $true -Andamento $false -AndamentoVivo $false -OrcaFechado $true -CicloParado $true -GatewayVivo $true) -ne 'AdiarGateway') { throw 'Gateway vivo adia' }
+if ((Get-ReparoAcao -Pendente $false -Andamento $false -AndamentoVivo $false -OrcaFechado $true -CicloParado $true -GatewayVivo $false) -ne 'Nada') { throw 'Sem pedido nada' }
+if ((Get-ReparoAcao -Pendente $true -Andamento $true -AndamentoVivo $true -OrcaFechado $false -CicloParado $false -GatewayVivo $false) -ne 'Aguardar') { throw 'Reparo vivo aguarda mesmo com Orca aberto' }
+if ((Get-ReparoAcao -Pendente $true -Andamento $true -AndamentoVivo $false -OrcaFechado $false -CicloParado $false -GatewayVivo $false) -ne 'Concluir') { throw 'Reparo terminado conclui' }
+$sr = Get-AtalhoReparoSpec -Script 'C:\x\orca_ciclo.ps1' -PowerShell 'ps.exe'
+if ($sr.args -notmatch '-WindowStyle Hidden' -or $sr.args -notmatch '-AgendarReparoHermes -Notificar$') { throw "Atalho do reparo: $($sr.args)" }
+$script:n += 8
+
+# Reparo agendado no -Watch com stub: Orca fecha -> para -> lanca uma vez; Orca reabre durante o
+# reparo -> gateway segurado, reparo intocado; fim com sucesso apaga o pedido; falha vira falhou.json.
+$EstadoDir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-reparo-" + [guid]::NewGuid().ToString('N'))
+$script:lancados = @(); $script:notas = @(); $script:paradas = 0
+$script:eu = Get-ProcessoInfo -ProcessId $PID
+function Start-ReparoHermes { param([bool] $DryRunReparo) $script:lancados += $DryRunReparo; @{ nome = $script:eu.Name; pid = $PID; inicio = $script:eu.Inicio } }
+function Show-NotificacaoReparo { param([string] $Texto) $script:notas += $Texto }
+function Invoke-CicloPasso { param([hashtable] $Estado, [datetime] $Agora) & $script:InvokeCicloPassoReal -Estado $Estado -Agora $Agora }
+function Invoke-CicloStop { $script:acoes += 'stop'; Save-Ciclo -Processos @() -Ativo $false }
+function Invoke-CicloSaude { param([datetime] $Agora) $script:acoes += 'saude'; & $script:InvokeCicloSaudeReal -Agora $Agora | Out-Null }
+$script:gw = $false; $script:mon = $true; $script:pai = $true; $script:ka = $true; $script:wslParado = $false; $script:Saude = @{}
+function Stop-Process { throw 'o guardiao nunca encerra o reparo' }
+try {
+    $st = @{ fechadoDesde = $null; avisou = $false; jogo = $false }
+    $script:orca = $true; $script:acoes = @(); $script:subidos = @()
+    Invoke-Voltas $st 0 0
+    $DryRunReparo = $true; Invoke-AgendarReparo; $DryRunReparo = $false
+    $ped = Get-Content -LiteralPath (Get-ReparoCaminho 'pendente') -Raw | ConvertFrom-Json
+    if (-not $ped.dryRun -or -not $ped.pedidoEm) { throw 'Pedido do reparo' }
+    # Orca aberto: nada lanca.
+    Invoke-Voltas $st 5 10
+    if ($script:lancados.Count -ne 0) { throw 'Reparo lancado com o Orca aberto' }
+    # Modo jogo com o Orca aberto: para a fabrica mas nao lanca o reparo.
+    $Forcar = $false; Invoke-ModoJogo; Invoke-Voltas $st 15 60
+    if ($script:lancados.Count -ne 0 -or $script:acoes -notcontains 'stop') { throw "Modo jogo nao lanca o reparo: $($script:acoes -join ',')" }
+    Invoke-SairModoJogo; $script:acoes = @(); Invoke-Voltas $st 65 65
+    # Orca fecha: debounce, Parar e entao lanca uma unica vez (gateway ja morto).
+    $script:orca = $false; $script:acoes = @()
+    Invoke-Voltas $st 70 85
+    if ($script:lancados.Count -ne 0) { throw 'Reparo antes do debounce' }
+    Invoke-Voltas $st 90 120
+    if (($script:acoes -join ',') -ne 'stop' -or $script:lancados.Count -ne 1 -or -not $script:lancados[0]) { throw "Parar e lancar uma vez: $($script:acoes -join ',') lancados=$($script:lancados.Count)" }
+    $and = Get-Content -LiteralPath (Get-ReparoCaminho 'andamento') -Raw | ConvertFrom-Json
+    if ($and.pid -ne $PID -or -not $and.desde) { throw 'Andamento do reparo' }
+    if (-not (Test-ReparoEmAndamento)) { throw 'Reparo deveria constar em andamento' }
+    # Orca reabre durante o reparo: sobe o resto, gateway segurado, reparo intocado.
+    $script:orca = $true; $script:acoes = @(); $script:subidos = @()
+    Invoke-Voltas $st 125 400
+    if ($script:acoes[0] -ne 'start' -or $script:subidos -contains 'gateway' -or $script:lancados.Count -ne 1) { throw "Gateway subiu durante o reparo: $($script:subidos -join ',')" }
+    if (-not (Test-Path (Get-ReparoCaminho 'andamento')) -or -not (Test-Path (Get-ReparoCaminho 'pendente'))) { throw 'Reparo em andamento perdeu estado' }
+    # Reparo termina com sucesso (involucro grava o resultado; PID deixa de conferir).
+    Write-Sem-Bom -Caminho (Get-ReparoCaminho 'andamento') -Texto '{"pid":999999991,"nome":"powershell","inicio":"x","desde":"2026-12-23T10:00:00Z"}'
+    Write-Sem-Bom -Caminho (Get-ReparoCaminho 'resultado') -Texto '{"codigo":0,"erro":"","backup":"C:\\x\\backups\\reparo-1","dryRun":true}'
+    $script:subidos = @(); Invoke-Voltas $st 405 405
+    foreach ($tp in 'pendente', 'andamento', 'resultado', 'falhou') { if (Test-Path (Get-ReparoCaminho $tp)) { throw "Sucesso deveria limpar $tp" } }
+    if ($script:notas.Count -ne 1 -or $script:notas[0] -notmatch 'sucesso') { throw "Notificacao de sucesso: $($script:notas -join '|')" }
+    # Processo do reparo terminado: o gateway volta a ser cuidado ja nessa volta.
+    if ($script:subidos -notcontains 'gateway') { throw 'Gateway deveria subir depois do reparo' }
+    $lr = Get-Content -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Raw
+    if ($lr -notmatch ' reparo agendado \(dryRun=True\)' -or $lr -notmatch ' reparo iniciado: reparar_hermes\.ps1 \(dryRun=True\)' -or $lr -notmatch ' reparo concluido com sucesso \(dry run\)\. log/backup: C:\\x\\backups\\reparo-1') { throw "Resumo do reparo no log: $lr" }
+
+    # Falha: pedido vira falhou.json com motivo e nao repete; gateway vivo apos parar adia.
+    Invoke-AgendarReparo
+    $script:orca = $false; $script:gw = $true; $script:acoes = @()
+    Invoke-Voltas $st 415 460
+    if ($script:lancados.Count -ne 1) { throw 'Gateway vivo deveria adiar o reparo' }
+    if (-not (Select-String -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Pattern ' reparo adiado: gateway Hermes ainda vivo' -Quiet)) { throw 'Adiamento fora do log' }
+    $script:gw = $false; Invoke-Voltas $st 465 465
+    if ($script:lancados.Count -ne 2 -or $script:lancados[1]) { throw 'Reparo real (sem dry run) deveria lancar apos o gateway sair' }
+    Write-Sem-Bom -Caminho (Get-ReparoCaminho 'andamento') -Texto '{"pid":999999991,"nome":"powershell","inicio":"x"}'
+    Write-Sem-Bom -Caminho (Get-ReparoCaminho 'resultado') -Texto '{"codigo":3,"erro":"","backup":""}'
+    Invoke-Voltas $st 470 470
+    $fl = Get-Content -LiteralPath (Get-ReparoCaminho 'falhou') -Raw | ConvertFrom-Json
+    if ($fl.codigo -ne 3 -or $fl.motivo -notmatch 'hermes update falhou' -or -not $fl.pedidoEm) { throw "Falhou.json: $($fl | ConvertTo-Json -Compress)" }
+    if ((Test-Path (Get-ReparoCaminho 'pendente')) -or (Test-Path (Get-ReparoCaminho 'andamento'))) { throw 'Falha deveria tirar o pedido e o andamento' }
+    if ($script:notas[-1] -notmatch 'falhou') { throw 'Notificacao de falha' }
+    Invoke-Voltas $st 475 600
+    if ($script:lancados.Count -ne 2) { throw 'Falha nao repete sozinha' }
+    # Involucro morto sem resultado: falha explicita.
+    Invoke-AgendarReparo
+    if (Test-Path (Get-ReparoCaminho 'falhou')) { throw 'Novo pedido substitui o falhou.json' }
+    Invoke-Voltas $st 605 605
+    Write-Sem-Bom -Caminho (Get-ReparoCaminho 'andamento') -Texto '{"pid":999999991,"nome":"powershell","inicio":"x"}'
+    Invoke-Voltas $st 610 610
+    if (((Get-Content -LiteralPath (Get-ReparoCaminho 'falhou') -Raw | ConvertFrom-Json).motivo) -notmatch 'sem resultado') { throw 'Involucro sem resultado' }
+} finally { Remove-Item function:\Stop-Process -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
+$script:n += 22
+
+# Involucro real (-ExecutarReparoHermes) com stub: processo oculto em BelowNormal, codigo e -DryRun repassados.
+$EstadoDir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-reparo-e2e-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $EstadoDir | Out-Null
+$stub = Join-Path $EstadoDir 'stub_reparo.ps1'
+Write-Sem-Bom -Caminho $stub -Texto ("param([switch] `$DryRun)`r`n[IO.File]::WriteAllText((Join-Path `$PSScriptRoot 'stub.txt'), ('dry=' + [bool]`$DryRun + ' prio=' + (Get-Process -Id `$PID).PriorityClass))`r`nexit ([int](Get-Content (Join-Path `$PSScriptRoot 'codigo.txt')))")
+$reparoAntes = $script:ReparoPs1; $script:ReparoPs1 = $stub
+try {
+    '0' | Set-Content (Join-Path $EstadoDir 'codigo.txt')
+    $r = & $script:StartReparoReal -DryRunReparo $true
+    $pr = Get-Process -Id $r.pid
+    if (-not $pr.WaitForExit(60000)) { throw 'Involucro nao terminou' }
+    $res = Get-Content -LiteralPath (Get-ReparoCaminho 'resultado') -Raw | ConvertFrom-Json
+    if ($res.codigo -ne 0 -or -not $res.dryRun) { throw "Resultado do involucro: $($res | ConvertTo-Json -Compress)" }
+    $sx = Get-Content (Join-Path $EstadoDir 'stub.txt') -Raw
+    if ($sx -ne 'dry=True prio=BelowNormal') { throw "Stub viu: $sx" }
+    # Codigo de falha repassado (in-process, sem -DryRun).
+    '4' | Set-Content (Join-Path $EstadoDir 'codigo.txt')
+    $DryRunReparo = $false
+    if ((@(Invoke-ExecutarReparo)[-1]) -ne 4) { throw 'Codigo do involucro' }
+    if ((Get-Content -LiteralPath (Get-ReparoCaminho 'resultado') -Raw | ConvertFrom-Json).codigo -ne 4) { throw 'Resultado com codigo 4' }
+} finally { $script:ReparoPs1 = $reparoAntes; Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
+$script:n += 5
 
 # Tarefa do guardiao: logon + repeticao sem fim, IgnoreNew, sem limite, nao para na bateria.
 $def = New-TarefaGuardiaoDefinicao -Script 'C:\x\orca_ciclo.ps1' -Inicio $t0

@@ -2,6 +2,7 @@
 import http.client
 import json
 import subprocess
+import tempfile
 import time
 from time import monotonic
 from pathlib import Path
@@ -232,6 +233,262 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(data["monitor_status"]["gateway"], "unknown")
         self.assertFalse(data["orca"]["online"] or data["ollama"]["online"] or data["hermes"]["online"])
         self.assertIsNone(data["github"]["login"])
+
+
+class PeerCheckTests(unittest.TestCase):
+    """ORQUESTRAGEM_PEER_CHECK=1: a non-owner peer only reaches /api/health and the agent API."""
+    TOKEN = "t" * 43
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = panel.ThreadingHTTPServer((panel.HOST, 0), panel.Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.enterContext(patch.dict(panel.os.environ, {"ORQUESTRAGEM_PEER_CHECK": "1"}))
+        self.owner = self.enterContext(patch.object(panel.peer_identity, "is_owner", return_value=False))
+        self.agent = self.enterContext(patch.object(panel.controle, "agent_control", return_value={"ok": 1}))
+        self.control = self.enterContext(patch.object(panel.controle, "control", return_value={"owner": 1}))
+        self.enterContext(patch.object(panel.saude, "snapshot", return_value={"health": 1}))
+        self.enterContext(patch.object(panel.SNAPSHOT, "read", return_value={"status": 1}))
+        self.post = self.enterContext(patch.object(panel.painel_acoes, "post", return_value={"done": 1}))
+        self.enterContext(patch.object(panel, "handle_login",
+                                       lambda handler: handler.send_json({"state": "test"}, 202)))
+
+    def request(self, path, method="GET", body=None, **headers):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=4)
+        try:
+            conn.request(method, path, body=body, headers={"Host": panel.ADDRESS, **headers})
+            res = conn.getresponse()
+            return res.status, res.read(), res.getheader("Set-Cookie")
+        finally:
+            conn.close()
+
+    def agent_post(self, body=b'{"action":"task_plan"}', **headers):
+        base = {"X-Painel": "1", "Origin": panel.ORIGIN, "Content-Type": "application/json",
+                "X-Orq-Agente": "hermes", "Authorization": "Bearer " + self.TOKEN}
+        base.update(headers)
+        return self.request("/api/control", "POST", body, **{k: v for k, v in base.items() if v is not None})
+
+    def test_non_owner_reaches_health_only(self):
+        self.assertEqual(self.request("/api/health")[:2], (200, b'{"health": 1}'))
+        nav = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+        code, _, cookie = self.request("/", **nav)
+        self.assertEqual((code, cookie), (403, None))
+        for path in ("/dashboard.html", "/api/status", "/api/fabrica", "/api/fabrica/tarefa?task=x"):
+            self.assertEqual(self.request(path)[0], 403, path)
+        owner_post = {"X-Painel": "1", "Origin": panel.ORIGIN, "Content-Type": "application/json"}
+        for path in sorted(panel.painel_acoes.POST_PATHS) + ["/api/vision", "/api/github/login", "/api/control"]:
+            self.assertEqual(self.request(path, "POST", b"{}", **owner_post)[0], 403, path)
+        self.post.assert_not_called()
+        self.control.assert_not_called()
+
+    def test_agent_api_requires_credentials(self):
+        self.assertEqual(self.agent_post(Authorization=None)[0], 403)
+        self.assertEqual(self.agent_post(**{"X-Orq-Agente": None})[0], 403)
+        self.assertEqual(self.agent_post(Authorization="Basic abc")[0], 403)
+        self.assertEqual(self.agent_post(**{"X-Orq-Agente": "bad/name"})[0], 403)
+        self.assertEqual(self.agent_post(Origin="https://evil.invalid")[0], 403)
+        self.agent.assert_not_called()
+        code, body, _ = self.agent_post()
+        self.assertEqual((code, json.loads(body)), (200, {"ok": 1}))
+        self.agent.assert_called_once_with({"action": "task_plan"}, "hermes", self.TOKEN)
+        # vision and other paths stay closed even with valid agent headers
+        self.assertEqual(self.request("/api/vision", "POST", b"x", **{
+            "X-Painel": "1", "Origin": panel.ORIGIN, "Content-Type": "image/png",
+            "X-Orq-Agente": "hermes", "Authorization": "Bearer " + self.TOKEN})[0], 403)
+
+    def test_agent_refusal_is_403(self):
+        self.agent.side_effect = panel.controle.AgentRefused("Operação exclusiva do dono.")
+        code, body, _ = self.agent_post(b'{"action":"send"}')
+        self.assertEqual(code, 403)
+        self.assertIn("dono", json.loads(body)["error"])
+        self.control.assert_not_called()
+
+    def test_owner_keeps_everything(self):
+        self.owner.return_value = True
+        self.assertEqual(self.request("/api/status")[0], 200)
+        code, _, cookie = self.request("/", **{"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"})
+        self.assertEqual(code, 200)
+        self.assertIsNotNone(cookie)
+        code, body, _ = self.request("/api/control", "POST", b'{"action":"send"}', **{
+            "X-Painel": "1", "Origin": panel.ORIGIN, "Content-Type": "application/json"})
+        self.assertEqual((code, json.loads(body)), (200, {"owner": 1}))
+        self.agent.assert_not_called()
+
+    def test_without_flag_nothing_changes(self):
+        with patch.dict(panel.os.environ, {"ORQUESTRAGEM_PEER_CHECK": ""}):
+            self.assertEqual(self.request("/api/status")[0], 200)
+            code, body, _ = self.agent_post(b'{"action":"send"}')
+            self.assertEqual((code, json.loads(body)), (200, {"owner": 1}))
+        self.owner.assert_not_called()
+        self.agent.assert_not_called()
+
+
+class RemoteReadOnlyTests(unittest.TestCase):
+    """tailscale serve: an allowed remote Host reads only; it never becomes the owner."""
+    REMOTE = "thiago.tail964b2e.ts.net"
+    NAV = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = panel.ThreadingHTTPServer((panel.HOST, 0), panel.Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.enterContext(patch.object(panel, "REMOTE_FILE", Path(__file__).with_name("nao-existe.json")))
+        env = {k: v for k, v in panel.os.environ.items()
+               if k not in ("ORQUESTRAGEM_REMOTE_HOSTS", "ORQUESTRAGEM_REMOTE_LOGIN", "ORQUESTRAGEM_PEER_CHECK")}
+        self.enterContext(patch.dict(panel.os.environ, env, clear=True))
+        self.enterContext(patch.object(panel.saude, "snapshot", return_value={"health": 1}))
+        self.enterContext(patch.object(panel.SNAPSHOT, "read", return_value={
+            "github": {}, "ollama": {}, "orca": {}, "loginFlow": {"state": "pending", "code": "ABCD-1234"}}))
+        self.enterContext(patch.object(panel.controle, "overview", return_value={
+            "metrics": {}, "usage": {}, "projects": ["p"], "installed": [], "handoff": {"secret": 1}}))
+        self.enterContext(patch.object(panel.fabrica_status, "snapshot", return_value={"counts": {}}))
+        self.enterContext(patch.object(panel.contract_runtime, "store", return_value=object()))
+        self.enterContext(patch.object(panel.painel_acoes, "detail", return_value={"task": {}}))
+        self.control = self.enterContext(patch.object(panel.controle, "control", return_value={"owner": 1}))
+        self.vision = self.enterContext(patch.object(panel.controle, "vision", return_value={"owner": 1}))
+        self.post = self.enterContext(patch.object(panel.painel_acoes, "post", return_value={"done": 1}))
+        self.login = []
+        self.enterContext(patch.object(panel, "handle_login",
+                                       lambda handler: (self.login.append(1), handler.send_json({}, 202))))
+
+    def configure(self, hosts=REMOTE, login=None):
+        panel.os.environ["ORQUESTRAGEM_REMOTE_HOSTS"] = hosts
+        if login is not None:
+            panel.os.environ["ORQUESTRAGEM_REMOTE_LOGIN"] = login
+
+    def request(self, path, method="GET", body=None, host=REMOTE, **headers):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=4)
+        try:
+            conn.request(method, path, body=body, headers={"Host": host, **headers})
+            res = conn.getresponse()
+            return res.status, res.read(), res.getheader("Set-Cookie")
+        finally:
+            conn.close()
+
+    def ts(self, **extra):
+        """Headers as tailscale serve sends them for a tailnet user."""
+        return {"Tailscale-User-Login": "dono@example.com", "Tailscale-User-Name": "Dono",
+                "X-Forwarded-For": "100.64.0.2", "X-Forwarded-Proto": "https", **extra}
+
+    def owner_posts(self, **headers):
+        base = {"X-Painel": "1", "Content-Type": "application/json", **headers}
+        paths = sorted(panel.painel_acoes.POST_PATHS) + ["/api/control", "/api/vision", "/api/github/login"]
+        return [(path, self.request(path, "POST", b'{"action":"send"}', **base)[0]) for path in paths]
+
+    def assert_no_writes(self):
+        self.post.assert_not_called()
+        self.control.assert_not_called()
+        self.vision.assert_not_called()
+        self.assertEqual(self.login, [])
+
+    def test_remote_host_without_config_refused(self):
+        for path in ("/", "/api/status", "/api/fabrica", "/api/health"):
+            self.assertEqual(self.request(path, **self.ts(), **self.NAV)[0], 403, path)
+            self.assertEqual(self.request(path, **self.NAV)[0], 403, path)
+        self.assertTrue(all(code == 403 for _, code in self.owner_posts(**self.ts())))
+        self.assert_no_writes()
+
+    def test_remote_get_reads_without_owner_session(self):
+        self.configure()
+        code, body, cookie = self.request("/", **self.ts(), **self.NAV)
+        self.assertEqual((code, cookie), (200, None))
+        self.assertIn(b'<html data-remoto="1" ', body)
+        self.assertEqual(self.request("/api/health", **self.ts())[:2], (200, b'{"health": 1}'))
+        code, body, _ = self.request("/api/status", **self.ts())
+        status = json.loads(body)
+        self.assertEqual((code, status["loginFlow"], status["remote"]), (200, {}, True))
+        self.assertNotIn(b"ABCD", body)
+        code, body, _ = self.request("/api/overview", **self.ts())
+        self.assertEqual(code, 200)
+        self.assertNotIn("handoff", json.loads(body))
+        self.assertEqual(self.request("/api/fabrica", **self.ts())[0], 200)
+        self.assertEqual(self.request("/api/fabrica/tarefa?task=x", **self.ts())[0], 200)
+        self.assertEqual(self.request("/api/status", host=self.REMOTE.upper() + ":443", **self.ts())[0], 200)
+        for path in ("/api/control", "/api/fabrica/acao/pedir", "/api/github/login", "/.env"):
+            self.assertIn(self.request(path, **self.ts())[0], (403, 404), path)
+
+    def test_remote_post_and_actions_403(self):
+        self.configure()
+        origin = {"Origin": "https://" + self.REMOTE}
+        for path, code in self.owner_posts(**self.ts(**origin)):
+            self.assertEqual(code, 403, path)
+        # Even a valid local session cookie and the local Origin do not turn a remote Host into the owner.
+        for path, code in self.owner_posts(Origin=panel.ORIGIN, Cookie="painel=x"):
+            self.assertEqual(code, 403, path)
+        self.assert_no_writes()
+
+    def test_remote_guards(self):
+        self.configure(self.REMOTE + ",127.0.0.1,localhost,bad host")
+        self.assertEqual(panel.remote_config()[0], frozenset({self.REMOTE}))
+        for headers in ({"Origin": "https://evil.invalid"}, {"Origin": "null"}, {"Sec-Fetch-Site": "cross-site"}):
+            self.assertEqual(self.request("/api/status", **self.ts(**headers))[0], 403, headers)
+        # Unknown host, with or without Tailscale headers (DNS rebinding included): refused.
+        for host in ("evil.invalid", "thiago.tail964b2e.ts.net.evil.invalid", "100.88.99.26"):
+            self.assertEqual(self.request("/api/status", host=host)[0], 403, host)
+            self.assertEqual(self.request("/", host=host, **self.ts(), **self.NAV)[0], 403, host)
+        # Tailscale identity or proxy headers with the local Host never yield the owner.
+        for headers in (self.ts(), {"Tailscale-User-Login": "x"}, {"X-Forwarded-Host": self.REMOTE}):
+            code, _, cookie = self.request("/", host=panel.ADDRESS, **headers, **self.NAV)
+            self.assertEqual((code, cookie), (403, None), headers)
+            self.assertEqual(self.request("/api/control", "POST", b'{"action":"send"}', host=panel.ADDRESS, **{
+                "X-Painel": "1", "Origin": panel.ORIGIN, "Content-Type": "application/json", **headers})[0], 403)
+        self.assert_no_writes()
+
+    def test_required_tailnet_login(self):
+        self.configure(login="dono@example.com")
+        self.assertEqual(self.request("/api/status", **self.ts())[0], 200)
+        self.assertEqual(self.request("/api/status", **self.ts(**{"Tailscale-User-Login": "outro@example.com"}))[0], 403)
+        no_login = {k: v for k, v in self.ts().items() if k != "Tailscale-User-Login"}
+        self.assertEqual(self.request("/api/status", **no_login)[0], 403)
+
+    def test_config_file(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        file = folder / "painel-remoto.json"
+        file.write_text(json.dumps({"hosts": [self.REMOTE], "owner_login": "dono@example.com"}), encoding="utf-8")
+        with patch.object(panel, "REMOTE_FILE", file):
+            self.assertEqual(panel.remote_config(), (frozenset({self.REMOTE}), "dono@example.com"))
+            self.assertEqual(self.request("/api/status", **self.ts())[0], 200)
+            file.write_text("{not json", encoding="utf-8")
+            self.assertEqual(panel.remote_config(), (frozenset(), None))
+            self.assertEqual(self.request("/api/status", **self.ts())[0], 403)
+
+    def test_peer_check_requires_tailscaled(self):
+        self.configure()
+        panel.os.environ["ORQUESTRAGEM_PEER_CHECK"] = "1"
+        with patch.object(panel.peer_identity, "is_tailscaled", return_value=False), \
+                patch.object(panel.peer_identity, "is_owner", return_value=True):
+            self.assertEqual(self.request("/api/status", **self.ts())[0], 403)
+        with patch.object(panel.peer_identity, "is_tailscaled", return_value=True):
+            self.assertEqual(self.request("/api/status", **self.ts())[0], 200)
+            self.assertTrue(all(code == 403 for _, code in self.owner_posts(**self.ts())))
+        self.assert_no_writes()
+
+    def test_local_host_unchanged_with_remote_config(self):
+        self.configure()
+        code, body, cookie = self.request("/", host=panel.ADDRESS, **self.NAV)
+        self.assertEqual(code, 200)
+        self.assertIsNotNone(cookie)
+        self.assertNotIn(b"data-remoto", body)
+        code, body, _ = self.request("/api/status", host=panel.ADDRESS)
+        self.assertEqual(json.loads(body)["loginFlow"]["state"], "pending")
+        code, body, _ = self.request("/api/control", "POST", b'{"action":"send"}', host=panel.ADDRESS, **{
+            "X-Painel": "1", "Origin": panel.ORIGIN, "Content-Type": "application/json"})
+        self.assertEqual((code, json.loads(body)), (200, {"owner": 1}))
+
 
 if __name__ == "__main__":
     unittest.main()

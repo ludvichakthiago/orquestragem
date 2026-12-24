@@ -1,6 +1,5 @@
 """End to end: worktree -> deliverable -> real check -> independent review -> gate -> completed."""
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,9 +19,7 @@ DIGEST = {'algorithm': 'sha256', 'value': 'd' * 64}
 PY = sys.executable
 
 
-def git(cwd, *args):
-    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=str(cwd),
-                          check=True, capture_output=True, text=True).stdout
+from git_teste import git  # noqa: E402 (repete uma vez falha passageira e mostra o stderr)
 
 
 

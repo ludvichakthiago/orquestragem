@@ -43,8 +43,9 @@ import learning
 import medicao
 import capacity
 import regression
+import auto_dispatch  # dependente liberada pela aprovacao do dono vai sozinha
 import dispatcher  # roadmap 1: o motor despacha tarefas admitidas (dashboard/dispatcher.py)
-from contracts import ContractError
+from contracts import ContractError, actor_key
 
 ENGINE_OPS = ('capacity_check','rule_regression','incident_report','incident_list','rollback','rule_propose','rule_approve','rule_export','route','metrics_record','metrics_summary','budget_grant','budget_status','budget_call','context_save','context_briefing','integrate','package_build','package_approve','task_create','attempt_report','gate_snapshot','gate_check','gate_review','gate_evaluate','gate_apply','attempt_open','attempt_confirm','attempt_replace','worktree_create','worktree_base',
               'resource_reserve','resource_release','resource_charge','resource_usage','handoff_check')
@@ -879,6 +880,8 @@ def engine(folder,op,req):
             raise ValueError('Campo inválido: request_id')
         tid=str(uuid.uuid5(uuid.UUID(project_id),'task:'+request)) if request else str(uuid.uuid4())
         deps=task_dependencies(req.get('dependencies'))
+        # parametros do dispatch automatico (create --auto-dispatch): validados como no dispatch, sem token
+        auto=auto_dispatch.validate_params(req.get('auto_dispatch'),role)
         value=dict(contract_runtime.envelope(project_id,tid),revision=1,kind=kind,
             requirements=items('requirements',('id','text')),acceptance_criteria=criteria,dependencies=deps,
             state='draft',delivery_decision='not_applicable' if kind=='analysis' else 'pending',
@@ -897,7 +900,10 @@ def engine(folder,op,req):
             dependency_check(store.catalog(conn),project_id,tid,deps)
             store.insert('Task',value,conn=conn)
             store.transition('Task',tid,'ready',expected_revision=1,conn=conn)
-            out={'task_id':tid,'revision':store.get(tid,conn=conn)['revision'],'role':role,'dependencies':deps}
+            if auto is not None:
+                auto_dispatch.save_params(conn,tid,auto)
+            out={'task_id':tid,'revision':store.get(tid,conn=conn)['revision'],'role':role,'dependencies':deps,
+                 'auto_dispatch':auto}
             if auto_artifact:
                 out['auto_artifact']=auto_artifact
             out['artifacts']=dispatcher.task_artifacts(value)
@@ -1058,6 +1064,9 @@ def control(req):
         result['task_revision']={k:v['revision'] for k,v in tasks.items()}
         # arquivos que cada tarefa precisa entregar (criterios 'artifact'), conferidos pelo check
         result['artifacts']={k:dispatcher.task_artifacts(v) for k,v in tasks.items() if dispatcher.task_artifacts(v)}
+        # despacho automatico: parametros gravados no create e o ultimo evento (liberada, despachada...)
+        params,evts=auto_dispatch.all_params(store),auto_dispatch.events(store)
+        result['auto_dispatch']={k:auto_dispatch.view(store,k,params,evts) for k in tasks if k in params or k in evts}
         return result
     if op=='task_admit':
         project_id=str(uuid.uuid5(uuid.NAMESPACE_URL,str(folder.resolve()).casefold()))
@@ -1092,6 +1101,60 @@ def control(req):
     if op=='workers':
         return dict(workers=workers(folder))
     raise ValueError('Operação indisponível.')
+
+
+# Remote agent API (painel_local with ORQUESTRAGEM_PEER_CHECK=1, caller that is not the owner).
+# Default deny: an operation outside AGENT_OPS is refused; OWNER_ONLY is refused even if listed by mistake.
+AGENT_OPS={
+    'gestor':frozenset({'task_create','task_plan','task_admit','route','dispatch','dispatch_once',
+                        'dispatch_pending','dispatch_status','gpu_release','gate_evaluate','gate_apply',
+                        'context_save','context_briefing','handoff_check','incident_report','incident_list',
+                        'rule_propose','attempt_open','attempt_replace','worktree_create','worktree_base',
+                        'capacity_check','metrics_summary','budget_status','resource_usage'}),
+    'executor':frozenset({'attempt_confirm','attempt_report','gate_snapshot','gate_check','metrics_record',
+                          'resource_reserve','resource_release','resource_charge','resource_usage'}),
+    'reviewer':frozenset({'gate_review'}),
+    'checker':frozenset(),  # C6: no check_claim/check_result operation exists in the panel yet
+}
+# Executor operations bound to one Attempt: only the agent named as its executor may call them.
+EXECUTOR_ATTEMPT_OPS=frozenset(AGENT_OPS['executor']-{'resource_usage'})
+OWNER_ONLY=frozenset({'send','poll','mode','load','unload','diff','project','workers','reconcile','overview',
+                      'budget_grant','budget_call','rule_approve','rule_export','rule_regression',
+                      'package_build','package_approve','integrate','rollback'})
+REMOTE_ROLES=('gestor','executor','reviewer','checker')  # approver is never accepted remotely
+# Identity fields come from the authenticated headers only, never from the body.
+AGENT_STRIPPED=('token','agent_id','author','approver_id')
+
+
+class AgentRefused(PermissionError):
+    """Refusal of the remote agent API; the panel answers 403 with this fixed text."""
+
+
+def agent_control(req,agent_id,token):
+    if not isinstance(req,dict):
+        raise ValueError('Dados inválidos.')
+    op=req.get('action')
+    if not isinstance(op,str) or op in OWNER_ONLY or 'approver_id' in req:
+        raise AgentRefused('Operação exclusiva do dono.')
+    store=contract_runtime.store(BOOK)
+    try:
+        agent,held=agent_registry.authenticate_any(store,agent_id,token,REMOTE_ROLES)
+    except ContractError:
+        raise AgentRefused('Credencial de agente inválida.') from None
+    if not any(op in AGENT_OPS[role] for role in held):
+        raise AgentRefused('Operação não permitida para o papel do agente.')
+    req={k:v for k,v in req.items() if k not in AGENT_STRIPPED}
+    if op in EXECUTOR_ATTEMPT_OPS:
+        ident=req.get('attempt_id')
+        entry=store.catalog().get(ident if isinstance(ident,str) else '',{})
+        if (entry.get('kind')!='Attempt'
+                or actor_key(str((entry['data'].get('executor') or {}).get('agent') or ''))!=agent):
+            raise AgentRefused('Tentativa de outro executor.')
+    if op=='gate_review':
+        req.update(agent_id=agent,token=token)
+    if op=='context_save':
+        req['author']=agent
+    return control(req)
 
 
 def overview():

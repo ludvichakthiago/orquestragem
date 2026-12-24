@@ -5,7 +5,6 @@ import json
 import os
 from contextlib import redirect_stdout
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -29,9 +28,7 @@ HERMES = {'agent': 'hermes', 'model': 'qwen3.8:27b'}
 CLAUDE = {'agent': 'claude', 'model': 'claude-opus'}
 
 
-def git(cwd, *args):
-    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=str(cwd),
-                          check=True, capture_output=True, text=True).stdout
+from git_teste import git  # noqa: E402 (repete uma vez falha passageira e mostra o stderr)
 
 
 class FlowTests(unittest.TestCase):

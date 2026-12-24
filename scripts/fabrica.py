@@ -16,6 +16,8 @@ Use --help em cada comando.
 import argparse
 import hashlib
 import json
+import os
+from pathlib import Path
 import sys
 import urllib.error
 import urllib.request
@@ -25,10 +27,29 @@ URL = 'http://127.0.0.1:8765/api/control'
 ROLES = ('gestor', 'dev', 'security', 'ux', 'revisor')  # mesmo conjunto de dashboard/roles.py
 
 
+def agent_headers(environ=None):
+    """Identidade de agente para o painel com ORQUESTRAGEM_PEER_CHECK=1: ORQ_AGENTE_TOKEN_FILE aponta o
+    arquivo de token (fabrica_admin agent-add); o nome vem de ORQ_AGENTE ou do nome do arquivo
+    (<agente>.token). Sem a variavel, nenhum cabecalho (chamada do dono como hoje). O token nunca e
+    impresso nem vai para o corpo."""
+    environ = os.environ if environ is None else environ
+    path = environ.get('ORQ_AGENTE_TOKEN_FILE')
+    if not path:
+        return {}
+    token = read_text(path).strip()
+    agent = (environ.get('ORQ_AGENTE') or Path(path).stem).strip()
+    if not token or not agent:
+        raise ValueError('ORQ_AGENTE_TOKEN_FILE vazio ou sem nome de agente')
+    return {'X-Orq-Agente': agent, 'Authorization': 'Bearer ' + token}
+
+
 def call(body, url=URL, timeout=900):
-    request = urllib.request.Request(
-        url, json.dumps(body).encode('utf-8'),
-        {'Content-Type': 'application/json', 'X-Painel': '1', 'Origin': 'http://127.0.0.1:8765'})
+    headers = {'Content-Type': 'application/json', 'X-Painel': '1', 'Origin': 'http://127.0.0.1:8765'}
+    try:
+        headers.update(agent_headers())
+    except (OSError, ValueError, UnicodeError) as exc:
+        return {'error': 'token de agente ilegivel: %s' % exc.__class__.__name__}
+    request = urllib.request.Request(url, json.dumps(body).encode('utf-8'), headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as reply:
             return json.loads(reply.read())
@@ -85,6 +106,24 @@ def dispatch_wait(args):
     return wait
 
 
+AUTO_FLAGS = (('mechanical', 'mechanical'), ('model', 'model'), ('context', 'context_files'),
+              ('require_path', 'require_paths'), ('executor', 'executor'), ('profile', 'profile'))
+
+
+def auto_dispatch_params(args):
+    """create --auto-dispatch [--mechanical --model --context --require-path --executor --profile]: os mesmos
+    parametros do dispatch, gravados na tarefa para o motor despacha-la sozinho quando a aprovacao do dono
+    liberar as dependencias. Sem --auto-dispatch esses flags sao recusados (nada implicito)."""
+    given = {key: getattr(args, flag, None) for flag, key in AUTO_FLAGS}
+    given = {k: v for k, v in given.items() if v not in (None, False, [])}
+    if not getattr(args, 'auto_dispatch', False):
+        if given:
+            raise SystemExit('--mechanical/--model/--context/--require-path/--executor/--profile no create '
+                             'exigem --auto-dispatch')
+        return None
+    return given
+
+
 def build(args):
     """Translate CLI arguments to one panel action. Pure, so it is testable without a server."""
     base = {'project': args.project}
@@ -116,6 +155,9 @@ def build(args):
                     request_id=args.request or str(uuid.uuid4()))
         if args.depends_on:
             body['dependencies'] = [dependency(raw) for raw in args.depends_on]
+        auto = auto_dispatch_params(args)
+        if auto is not None:
+            body['auto_dispatch'] = auto
         return body
     if cmd == 'route':
         requirements = {'complexity': args.complexity, 'mechanical': args.mechanical}
@@ -221,6 +263,17 @@ def parser():
                    help='so admite esta tarefa depois que TASK_ID (do mesmo projeto) passar no gate; condicao '
                         'completed (padrao) ou approved (concluida e com entrega aprovada). Repita.')
     n.add_argument('--max-attempts', type=int, default=2)
+    n.add_argument('--auto-dispatch', action='store_true',
+                   help='grava os parametros do dispatch: quando a aprovacao do dono liberar as dependencias, '
+                        'o motor admite e despacha esta tarefa sozinho (nao vale para security)')
+    n.add_argument('--mechanical', action='store_true', help='com --auto-dispatch: dev mecanico no coder local')
+    n.add_argument('--model', help='com --auto-dispatch: modelo do dispatch (como em dispatch --model)')
+    n.add_argument('--context', action='append', metavar='CAMINHO',
+                   help='com --auto-dispatch: arquivo enviado ao executor local (repita, ate 8)')
+    n.add_argument('--require-path', action='append', metavar='CAMINHO',
+                   help='com --auto-dispatch: arquivo extra que o check exige no commit')
+    n.add_argument('--executor', choices=['brief', 'claude'], help='com --auto-dispatch: rota externa')
+    n.add_argument('--profile', help='com --auto-dispatch: perfil de check do dono (padrao tests)')
     n.add_argument('--request', help='id da requisicao; repetir com o mesmo id nao duplica a tarefa')
     rt = sub.add_parser('route', help='qual modelo/agente executa o papel (somente consulta)')
     rt.add_argument('--kind', choices=['analysis', 'implementation', 'maintenance'], default='implementation')

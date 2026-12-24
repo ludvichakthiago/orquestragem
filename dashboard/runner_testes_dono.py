@@ -20,6 +20,12 @@ SystemExit em setUpClass escapa do run() e tambem nao deixa marcador.
 --name, com nonce e arquivo de resultado novos por filho, num diretorio temporario proprio fora do
 worktree. Cada filho tem exatamente as garantias acima; o pai soma as contagens e reprova se algum
 filho nao deixar marcador valido (cada lote sem marcador conta como erro).
+Repeticao (so no modo --jobs): um lote que termina com falha/erro, ou sem marcador valido, roda de novo
+UMA vez, sozinho, depois dos demais, com nonce e arquivo novos. Se passar, vale a repeticao e o resumo
+registra "intermitente: <ids> (passou na repeticao)"; se falhar de novo, a falha conta. O modo serial
+(sem --jobs) nunca repete. Lote morto pelo --deadline nao repete.
+Resumo: no fim (dentro da cauda que o motor guarda) o runner imprime os ids dos testes que falharam ou
+erraram e as primeiras linhas de cada traceback, com limite de tamanho.
 Testes que dependem de rodar no mesmo processo que outra classe nao devem usar --jobs. Com --deadline S
 o pai mata o filho que passar de S segundos desde o inicio (o lote conta como erro) e nao abre outros:
 assim o timeout do motor, que so mata o pai, nao deixa filhos rodando no worktree.
@@ -47,6 +53,11 @@ _OPTS = {'--start': 'start', '--pattern': 'pattern', '--top': 'top', '--name': '
 KEYS = ('ran', 'failures', 'errors', 'skipped', 'expected_failures', 'unexpected_successes')
 MAX_JOBS = 32
 CHUNK = 8  # testes por lote: classe maior vira varios lotes (setUpClass roda em cada um)
+MARKER_BYTES = 1 << 16  # o marcador leva a lista (limitada) de problemas, alem das contagens
+MAX_PROBLEMS = 20  # testes com falha/erro descritos no marcador e no resumo
+TRACE_LINES = 6  # linhas de cada traceback no resumo (as primeiras e a ultima, que traz a excecao)
+LINE_CHARS = 200
+SUMMARY_CHARS = 3000  # o resumo cabe com folga na cauda de ~6 KiB que o motor guarda
 
 
 def _args(argv):
@@ -126,26 +137,120 @@ def batches(suite, size=CHUNK):
     return out
 
 
+def _cut(text, size=LINE_CHARS):
+    text = str(text).replace('\r', '')
+    return text if len(text) <= size else text[:size - 3] + '...'
+
+
+def _trace(text):
+    """Primeiras linhas do traceback e a ultima (a excecao), cada uma cortada."""
+    lines = [line for line in str(text).splitlines() if line.strip()]
+    if len(lines) > TRACE_LINES:
+        lines = lines[:TRACE_LINES - 2] + ['...', lines[-1]]
+    return [_cut(line) for line in lines]
+
+
+def problems(result):
+    """[{'id','kind','lines'}] dos testes que falharam, erraram ou passaram sem dever (limitado)."""
+    items = [('ERROR', t, tb) for t, tb in result.errors] + [('FAIL', t, tb) for t, tb in result.failures]
+    items += [('UNEXPECTED_SUCCESS', t, '') for t in result.unexpectedSuccesses]
+    return [{'id': _cut(t.id(), 300), 'kind': kind, 'lines': _trace(tb)} for kind, t, tb in items[:MAX_PROBLEMS]]
+
+
+def _clean_problems(value):
+    """A lista do marcador do filho, validada e cortada (o filho roda o codigo testado)."""
+    out = []
+    for item in value if type(value) is list else ():
+        if type(item) is dict and type(item.get('id')) is str and type(item.get('kind')) is str \
+                and type(item.get('lines')) is list:
+            out.append({'id': _cut(item['id'], 300), 'kind': _cut(item['kind'], 20),
+                        'lines': [_cut(x) for x in item['lines'][:TRACE_LINES] if type(x) is str]})
+    return out[:MAX_PROBLEMS]
+
+
 def _read(path, nonce):
+    """(contagens, problemas) do marcador do filho, ou None se faltar, nao bater o nonce ou vier torto."""
     try:
         with open(path, 'rb') as f:
-            data = json.loads(f.read(4096).decode('utf-8'))
+            data = json.loads(f.read(MARKER_BYTES).decode('utf-8'))
     except (OSError, ValueError):
         return None
     if type(data) is not dict or type(data.get('nonce')) is not str or not hmac.compare_digest(data['nonce'], nonce):
         return None
     if not all(type(data.get(k)) is int and data[k] >= 0 for k in KEYS):
         return None
-    return {k: data[k] for k in KEYS}
+    return {k: data[k] for k in KEYS}, _clean_problems(data.get('problems'))
+
+
+def _clean(counts):
+    return not counts['failures'] and not counts['errors'] and not counts['unexpected_successes']
+
+
+def summary(found, flaky=()):
+    """Resumo final (vazio se nada falhou nem foi repetido), com no maximo ~SUMMARY_CHARS."""
+    flaky = list(flaky)
+    flaky_line = ''
+    if flaky:
+        more = len(flaky) - MAX_PROBLEMS
+        ids = ', '.join(flaky[:MAX_PROBLEMS]) + (' e mais %d' % more if more > 0 else '')
+        flaky_line = _cut('runner do dono: intermitente: %s (passou na repeticao)' % ids, 1200)
+    if not found:
+        return flaky_line
+    head = 'runner do dono: resumo, %d teste(s) com falha/erro:' % len(found)
+    body, room = [], SUMMARY_CHARS - len(head) - len(flaky_line) - 80
+    for at, item in enumerate(found):
+        block = ['  %s %s' % (item['kind'], item['id'])] + ['      ' + line for line in item['lines']]
+        size = sum(len(line) + 1 for line in block)
+        if size > room:
+            body.append('  ... (%d outro(s) omitido(s))' % (len(found) - at))
+            break
+        body += block
+        room -= size
+    return '\n'.join([head] + body + ([flaky_line] if flaky_line else []))
+
+
+def _say(text):
+    if text:
+        print(text, file=sys.stderr)
+        sys.stderr.flush()
 
 
 def run_parallel(groups, jobs, top, scratch, deadline=None):
-    """Roda os lotes em ate `jobs` filhos. Devolve (contagens somadas, lotes sem marcador valido)."""
+    """Roda os lotes em ate `jobs` filhos; lote com falha/erro ou sem marcador repete UMA vez, sozinho,
+    depois dos demais. Devolve (contagens somadas, lotes sem marcador valido, problemas, intermitentes)."""
     total = dict.fromkeys(KEYS, 0)
-    bad, lock, queue = [], threading.Lock(), list(enumerate(groups))
+    bad, found, flaky, again = [], [], [], []
+    lock, queue = threading.Lock(), list(enumerate(groups))
     env = {k: v for k, v in os.environ.items() if k not in (NONCE_ENV, OUT_ENV)}
     me = os.path.abspath(__file__)
     end = None if deadline is None else time.monotonic() + deadline
+
+    def run(index, ids, tag):
+        """(contagens, problemas); None se o lote nao deixou marcador valido; 'deadline' se morreu."""
+        out = os.path.join(scratch, '%s%d-%s.json' % (tag, index, secrets.token_hex(8)))
+        nonce = secrets.token_hex(32)
+        argv = [sys.executable, '-I', '-B', me, '--top', top]
+        for ident in ids:
+            argv += ['--name', ident]
+        left = None if end is None else end - time.monotonic()
+        killed = False
+        try:
+            if left is not None and left <= 0:
+                raise subprocess.TimeoutExpired(argv, 0)
+            done = subprocess.run(argv, env=env | {NONCE_ENV: nonce, OUT_ENV: out}, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=left)
+            text, code = done.stdout, done.returncode
+        except subprocess.TimeoutExpired as exc:  # subprocess.run ja matou o filho
+            text, code, killed = (exc.stdout or b'') + b'\nrunner do dono: lote passou do --deadline\n', -1, True
+        got = None if killed else _read(out, nonce)
+        with lock:
+            sys.stderr.write(text.decode('utf-8', 'replace'))
+            sys.stderr.flush()
+            if killed:
+                del queue[:]  # sem tempo: nenhum lote novo
+        if killed:
+            return 'deadline'
+        return got if got is not None and code in (0, 1) else None
 
     def work():
         while True:
@@ -153,37 +258,41 @@ def run_parallel(groups, jobs, top, scratch, deadline=None):
                 if not queue:
                     return
                 index, ids = queue.pop(0)
-            out, nonce = os.path.join(scratch, 'w%d-%s.json' % (index, secrets.token_hex(8))), secrets.token_hex(32)
-            argv = [sys.executable, '-I', '-B', me, '--top', top]
-            for ident in ids:
-                argv += ['--name', ident]
-            left = None if end is None else end - time.monotonic()
-            try:
-                if left is not None and left <= 0:
-                    raise subprocess.TimeoutExpired(argv, 0)
-                done = subprocess.run(argv, env=env | {NONCE_ENV: nonce, OUT_ENV: out}, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=left)
-                text, code = done.stdout, done.returncode
-            except subprocess.TimeoutExpired as exc:  # subprocess.run ja matou o filho
-                text, code = (exc.stdout or b'') + b'\nrunner do dono: lote passou do --deadline\n', -1
-                with lock:
-                    del queue[:]  # sem tempo: nenhum lote novo
-            counts = _read(out, nonce) if code != -1 else None
+            got = run(index, ids, 'w')
             with lock:
-                sys.stderr.write(text.decode('utf-8', 'replace'))
-                sys.stderr.flush()
-                if counts is None or code not in (0, 1):
+                if got == 'deadline':
                     bad.append(ids[0])
-                    continue
-                for key in KEYS:
-                    total[key] += counts[key]
+                elif got is None or not _clean(got[0]):
+                    again.append((index, ids, got))
+                else:
+                    for key in KEYS:
+                        total[key] += got[0][key]
 
     threads = [threading.Thread(target=work, daemon=True) for _ in range(min(jobs, len(groups)))]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    return total, bad
+    for index, ids, first in sorted(again, key=lambda item: item[0]):  # em serie: cada lote roda sozinho
+        if end is not None and end - time.monotonic() <= 0:
+            second = 'deadline'  # sem tempo para repetir: vale a primeira rodada
+        else:
+            _say('runner do dono: repetindo sozinho o lote de %s (%d teste(s))' % (ids[0], len(ids)))
+            second = run(index, ids, 'r')
+        if second not in (None, 'deadline') and _clean(second[0]):
+            for key in KEYS:
+                total[key] += second[0][key]
+            names = [item['id'] for item in first[1]] if first else []
+            flaky.extend(names or ['%s (lote sem marcador)' % ids[0]])
+            continue
+        final = first if second == 'deadline' else second
+        if final is None:
+            bad.append(ids[0])
+            continue
+        for key in KEYS:
+            total[key] += final[0][key]
+        found.extend(final[1])
+    return total, bad, found[:MAX_PROBLEMS], flaky
 
 
 def _write(out, data):
@@ -217,19 +326,19 @@ def main(argv):
             top = os.path.abspath(spec['top'] or spec['start'])
             scratch = tempfile.mkdtemp(prefix='orq-dono-jobs-')
             try:
-                total, bad = run_parallel(groups, spec['jobs'], top, scratch, spec['deadline'])
+                total, bad, found, flaky = run_parallel(groups, spec['jobs'], top, scratch, spec['deadline'])
             finally:
                 shutil.rmtree(scratch, ignore_errors=True)
             if bad:
                 print('runner do dono: %d lote(s) sem marcador valido, primeiro: %s' % (len(bad), bad[0]),
                       file=sys.stderr)
                 total['errors'] += len(bad)
+            _say(summary(found, flaky))
             print('runner do dono: %d lotes em %d processos; ran=%d failures=%d errors=%d skipped=%d'
                   % (len(groups), spec['jobs'], total['ran'], total['failures'], total['errors'], total['skipped']),
                   file=sys.stderr)
-            _write(out, dict(total, nonce=nonce))
-            ok = not total['failures'] and not total['errors'] and not total['unexpected_successes']
-            _finish(0 if ok else 1)
+            _write(out, dict(total, nonce=nonce, intermittent=len(flaky), problems=found))
+            _finish(0 if _clean(total) else 1)
         result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
     except BaseException as exc:  # SystemExit/KeyboardInterrupt fora de um teste: sem marcador
         print('runner do dono: execucao interrompida (%s)' % exc.__class__.__name__, file=sys.stderr)
@@ -237,7 +346,8 @@ def main(argv):
     data = {'nonce': nonce, 'ran': result.testsRun, 'failures': len(result.failures),
             'errors': len(result.errors), 'skipped': len(result.skipped),
             'expected_failures': len(result.expectedFailures),
-            'unexpected_successes': len(result.unexpectedSuccesses)}
+            'unexpected_successes': len(result.unexpectedSuccesses), 'problems': problems(result)}
+    _say(summary(data['problems']))
     _write(out, data)
     _finish(0 if result.wasSuccessful() else 1)
 

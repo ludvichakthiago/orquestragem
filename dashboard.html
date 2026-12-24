@@ -92,6 +92,8 @@ h1{font-size:clamp(32px,3.5vw,46px);font-weight:640;line-height:1.08;letter-spac
 .sub,small,.meta,.label,footer,.section-note{color:var(--muted);font-size:13px;line-height:1.5}
 .sub{margin-top:8px;display:flex;align-items:center;gap:8px}
 .account-actions{display:flex;align-items:center;gap:10px}
+body.remote .owner-only{display:none!important}
+.remote-chip{display:inline-flex;align-items:center;gap:6px;min-height:36px}.remote-chip .icon{width:15px;height:15px}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
 .good{color:var(--good)}.warn{color:var(--warn)}
 .sub .good{box-shadow:0 0 10px currentColor}
@@ -409,7 +411,7 @@ footer{flex-wrap:wrap;gap:6px}
 </header>
 <main id="main">
 <div class="title"><div><h1 id="heading">Visão geral</h1><div class="sub" role="status"><i class="dot" id="signal"></i><span id="sync">Consultando serviços locais…</span></div></div>
-<div class="account-actions"><button class="pill primary" id="openChat"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>Conversar</button><button class="pill glass" id="authBtn" aria-label="Conta do GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg> <span id="account">GitHub</span></button></div></div>
+<div class="account-actions"><span class="chip remote-chip" id="remoteChip" role="status" hidden><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>Somente leitura (remoto)</span><button class="pill primary owner-only" id="openChat"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>Conversar</button><button class="pill glass owner-only" id="authBtn" aria-label="Conta do GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg> <span id="account">GitHub</span></button></div></div>
 <div id="notice" hidden></div>
 <section id="ownerCard" class="card glass aura-host aura" aria-labelledby="ownerTitle" hidden><span class="aura-ring" aria-hidden="true"></span><div class="card-title"><h2 id="ownerTitle"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Aguardando você</h2><span class="chip" id="ownerChip"></span></div>
 <p class="section-note">A fábrica espera a sua decisão nestas tarefas. Abra a tarefa e confirme com o Windows Hello no PC.</p><div id="ownerList" class="owner-list"></div></section>
@@ -464,13 +466,13 @@ footer{flex-wrap:wrap;gap:6px}
 <section class="card glass"><div class="card-title"><h2><svg class="icon" aria-hidden="true"><use href="#i-wallet"/></svg> Capacidade e orçamento</h2></div><div id="fabricaInfo"><p class="section-note">Consultando a fábrica…</p></div></section>
 </div>
 <section id="activity" class="grid space" hidden>
-<div class="card glass"><div class="card-title"><h2>Fila do painel</h2><div class="inline"><button class="link" id="reconcileTasks">Reconciliar interrompidas</button><button class="link" id="reloadHistory">Atualizar</button></div></div>
+<div class="card glass"><div class="card-title"><h2>Fila do painel</h2><div class="inline"><button class="link owner-only" id="reconcileTasks">Reconciliar interrompidas</button><button class="link" id="reloadHistory">Atualizar</button></div></div>
 <p class="section-note" id="taskScope"></p><div id="timeline"></div></div>
 <div class="card glass"><div class="card-title"><h2>Repasses do Orca</h2></div><div id="workerList"></div></div>
 </section>
 <section id="catalog" class="card glass space" hidden>
 <div class="card-title"><h2>Carregamento local</h2></div>
-<div class="tools"><label for="preload">Ao abrir o Orca</label><select id="preload"><option value="manager">Manter o gestor pronto</option><option value="both">Manter gestor e Gemma prontos</option><option value="demand">Tudo sob demanda</option></select></div>
+<div class="tools owner-only"><label for="preload">Ao abrir o Orca</label><select id="preload"><option value="manager">Manter o gestor pronto</option><option value="both">Manter gestor e Gemma prontos</option><option value="demand">Tudo sob demanda</option></select></div>
 <p class="section-note">O primeiro uso de um modelo frio pode demorar. Auxiliares expiram após a última solicitação. Fechar o Orca libera os perfis gerenciados.</p>
 <div id="installed"></div></section>
 <section id="projectsPanel" class="stack" hidden>
@@ -480,7 +482,7 @@ footer{flex-wrap:wrap;gap:6px}
 <div class="card glass"><div class="card-title"><h2>Revisão de código</h2><span id="changed" class="meta"></span></div>
 <p class="section-note">Compare com HEAD e examine arquivos novos. Aprovar registra a revisão desta versão, sem fazer commit ou publicar. Mostramos até 100 fontes de até 512 KiB.</p>
 <select id="fileSelect" aria-label="Arquivo para revisar"></select><pre id="diffText" hidden></pre>
-<div class="tools"><small id="reviewState"></small><button class="pill" id="approve" disabled>Aprovar revisão</button></div></div>
+<div class="tools"><small id="reviewState"></small><button class="pill owner-only" id="approve" disabled>Aprovar revisão</button></div></div>
 </section>
 <section id="usagePanel" class="stack" hidden>
 <div class="grid">
@@ -527,7 +529,7 @@ footer{flex-wrap:wrap;gap:6px}
 <h3>Tentativas</h3><div id="faAttempts"></div>
 <div id="faCheck"></div>
 <h3>Decisões do dono</h3>
-<div class="fa-hello" id="faHelloNote"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span><strong>Confirmação no PC.</strong> Aprovar, reabrir ou cancelar abre o Windows Hello (PIN ou biometria) na tela deste computador. Confira se o código ao lado do botão é o mesmo do Windows Hello; se não for, cancele. No celular, só leitura por enquanto.</span></div>
+<div class="fa-hello owner-only" id="faHelloNote"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span><strong>Confirmação no PC.</strong> Aprovar, reabrir ou cancelar abre o Windows Hello (PIN ou biometria) na tela deste computador. Confira se o código ao lado do botão é o mesmo do Windows Hello; se não for, cancele. No celular, só leitura por enquanto.</span></div>
 <div id="faActions" class="fa-acts"></div>
 <p id="faMsg" class="section-note" role="status" aria-live="polite"></p>
 <button id="faReload" class="pill" type="button" hidden>Recarregar a página</button>
@@ -587,6 +589,9 @@ const $=id=>document.getElementById(id);
 const el=(tag,cls='',text='')=>{const n=document.createElement(tag);n.className=cls;n.textContent=text;return n};
 const NS='http://www.w3.org/2000/svg';
 const docEl=document.documentElement;
+// Remote read-only view (tailscale serve): the server marks the page; owner actions stay on the PC.
+const REMOTE=docEl.dataset.remoto==='1',READ_ONLY='Somente leitura (remoto): use o painel no PC.';
+if(REMOTE){document.body.classList.add('remote');$('remoteChip').hidden=false;document.title='Orquestragem · leitura'}
 const reduced=matchMedia('(prefers-reduced-motion: reduce)');
 // Movement only when the user allows it, outside economy mode and with the tab visible.
 const motionOK=()=>!reduced.matches&&document.body.dataset.quality!=='eco'&&!document.hidden;
@@ -735,6 +740,7 @@ async function refresh(){
   data=null;$('sync').textContent='Painel desconectado';$('signal').className='dot warn';serviceHealth(null);
   $('notice').hidden=false;
   if(e&&String(e.message).startsWith('status ')){$('notice').textContent='O servidor do painel respondeu com erro ('+e.message+'). Tente de novo em instantes.';return}
+  if(REMOTE){$('notice').textContent='Sem resposta do painel no PC. Confira se o PC está ligado e na tailnet.';return}
   $('notice').textContent='Para consultar os serviços e entrar no GitHub, execute iniciar-painel.cmd na pasta do projeto e abra ';
   const link=el('a','','http://127.0.0.1:8765/');link.href=link.textContent;$('notice').append(link);
  }finally{
@@ -775,7 +781,7 @@ function select(next){
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>select(b.dataset.page));
 $('details').onclick=()=>select('agents');$('allModels').onclick=()=>select('models');
 $('settings').onclick=()=>$('prefs').showModal();
-$('authBtn').onclick=()=>$('login').showModal();
+$('authBtn').onclick=()=>{if(!REMOTE)$('login').showModal()};
 $('refresh').onclick=refresh;
 
 // Dialogs: animated close, Esc and backdrop for the drawer.
@@ -844,6 +850,11 @@ function meter(node,pct){
  fill.style.width=Math.max(0,Math.min(pct,100))+'%';bar.append(fill);node.append(bar);
 }
 async function api(action,args={}){
+ if(REMOTE){
+  if(action!=='overview')throw Error(READ_ONLY);
+  const r=await fetch('/api/overview',{cache:'no-store',signal:AbortSignal.timeout(15000)});
+  const d=await r.json();if(!r.ok||d.error)throw Error(d.error||'Leitura indisponível.');return d;
+ }
  const r=await fetch('/api/control',{method:'POST',headers:{'X-Painel':'1','Content-Type':'application/json'},
  body:JSON.stringify({action,project,...args}),signal:AbortSignal.timeout(155000)});
  const d=await r.json();if(!r.ok||d.error)throw Error(d.error||'Operação não concluída.');
@@ -928,6 +939,7 @@ function catalog(){
  if(!extra.installed.length)empty('installed','Perfis locais indisponíveis. Confira o Ollama.');
  for(const model of extra.installed){
   const active=(data?.ollama.models||[]).find(x=>x.name===model);
+  if(REMOTE){addRow('installed',model,active?gib(active.vramMB)+' em VRAM':'Fora da memória');continue}
   const btn=el('button','pill',active?'Liberar':'Carregar');
   addRow('installed',model,active?gib(active.vramMB)+' em VRAM':'Fora da memória',btn);
   btn.onclick=async()=>{
@@ -1046,6 +1058,7 @@ function sending(b,text){
  $('chatState').textContent=text;
 }
 $('openChat').onclick=()=>{
+ if(REMOTE)return;
  $('chatProject').textContent='Orca · '+(project||'projeto local');
  $('conversation').showModal();
  if(!chatBusy)$('prompt').focus();
@@ -1106,6 +1119,9 @@ const gateText=t=>t.gate?.decision&&GATE[t.gate.decision]?'gate: '+GATE[t.gate.d
 const DELIVERY={approved:'aprovada por você',pending:'pendente de você',rejected:'rejeitada por você'};
 const MISSING={gate:'gate',dono:'sua aprovação',rejeitada:'entrega rejeitada',encerrada:'dependência encerrada'};
 const OWNER_WHY={entrega:['Entrega aceita pelo gate','Falta a sua aprovação'],reavaliar:['Bloqueada, mas o gate aceitaria agora','Aprove para reavaliar'],tentativas:['Tentativas esgotadas','Reabra com +1 tentativa ou cancele']};
+// Despacho automatico (auto_dispatch): a dependente liberada pela sua aprovacao vai sozinha.
+const AUTO={dispatched:'Despachada automaticamente após sua aprovação',awaiting_gestor:'Liberada, aguardando gestor',refused:'Liberada, aguardando gestor',modo_jogo:'Liberada, aguardando o fim do modo jogo',capacity:'Liberada, aguardando vaga',check_busy:'Liberada, aguardando a suíte em andamento',gpu_busy:'Liberada, aguardando a GPU',wait:'Despachada automaticamente, em espera do motor'};
+const autoText=a=>a?.code?(AUTO[a.code]||a.code):'';
 const waitText=t=>t.waiting_on?.length?t.waiting_on.map(w=>'esperando '+w.task+' (falta: '+(MISSING[w.missing]||w.missing)+')').join(' · '):'';
 function drawOwner(){
  const card=$('ownerCard'),items=fab?.awaiting_owner||[];
@@ -1145,7 +1161,7 @@ function taskCard(t){
  const foot=el('span','task-foot');foot.append(pips(t.attempts_used,t.attempts_max),el('span','',t.attempts_used+'/'+t.attempts_max));
  const g=gateText(t);if(g)foot.append(el('span','gate gate-'+t.gate.decision,g));
  const dv=t.state==='completed'?DELIVERY[t.delivery]:'';if(dv)top.append(el('span','deliv deliv-'+t.delivery,dv));
- const w=waitText(t);
+ const w=waitText(t)||autoText(t.auto);
  b.append(top,el('strong','',KIND[t.kind]||t.kind),...(w?[el('span','task-wait',w)]:[]),foot);
  b.setAttribute('aria-label','Tarefa '+t.id+', '+(KIND[t.kind]||t.kind)+', '+COL_ONE[t.col]+', papel '+(t.role||'dev')+', tentativas '+t.attempts_used+' de '+t.attempts_max+(g?', '+g:'')+(dv?', entrega '+dv:'')+(w?', '+w:''));
  b.onclick=()=>openTask(t.id,b);return b;
@@ -1300,6 +1316,7 @@ function openTask(id,origin){
  if(own)kv(facts,'Aguardando você',(OWNER_WHY[own.why]||[own.why,''])[1]||own.why,'warn');
  kv(facts,'Depende de',t.deps?.length?t.deps.join(', '):t.deps?'Nenhuma tarefa':'Não informado');
  if(t.waiting_on?.length)kv(facts,'Esperando',waitText(t),'warn');
+ if(t.auto?.code)kv(facts,'Despacho automático',autoText(t.auto)+' · '+t.auto.message,t.auto.code==='dispatched'?'good':'warn');
  if(t.parent)kv(facts,'Tarefa de origem',t.parent);
  b.append(facts);
  b.append(el('h3','','Medições'));
@@ -1386,7 +1403,7 @@ function camera(prev){
  nodes.forEach((n,i)=>pageAnimations.push(n.animate([{opacity:0,transform:'translate3d(0,14px,0) scale(.985)'},{opacity:1,transform:'none'}],{duration:460,delay:60+i*45,easing:'cubic-bezier(.2,.9,.25,1)',fill:'backwards'})));
 }
 for(const d of document.querySelectorAll('dialog')){if(d.classList.contains('drawer'))continue;const observer=new MutationObserver(()=>{if(d.open&&motionOK())d.animate([{opacity:0,transform:'scale(.94)'},{opacity:1,transform:'scale(1)'}],{duration:260,easing:'cubic-bezier(.2,.9,.25,1)'})});observer.observe(d,{attributes:true,attributeFilter:['open']})}
-const quality=$('quality');let lastQuality;try{quality.value=localStorage.getItem('painel-quality')||'balanced'}catch{}if(!quality.value)quality.value='balanced';
+const quality=$('quality');let lastQuality;const QUALITY0=REMOTE?'eco':'balanced';try{quality.value=localStorage.getItem('painel-quality')||QUALITY0}catch{}if(!quality.value)quality.value=QUALITY0;
 function setQuality(){document.body.dataset.quality=quality.value;lastQuality=quality.value;for(const o of optics.values()){o.inside=false;o.energy=0}wakeOptics();updateLens();try{localStorage.setItem('painel-quality',quality.value)}catch{}}
 quality.onchange=()=>{const prev=lastQuality;setQuality();wakeFabrica();note({eco:'Modo econômico: sem animações, fábrica a cada minuto.',balanced:'Efeitos equilibrados.',ultra:'Efeitos ultra.'}[quality.value],()=>{quality.value=prev;setQuality();wakeFabrica()})};
 setQuality();camera(null);
@@ -1414,7 +1431,7 @@ setQuality();camera(null);
  const STATE_TXT={completed:'concluída',ready:'pronta',validating:'em validação',blocked:'bloqueada',cancelled:'cancelada',running:'rodando'};
  const DELIV_TXT={approved:'entrega aprovada por você',pending:'entrega pendente de você',rejected:'entrega rejeitada',not_applicable:'sem entrega a aprovar'};
  function done(d){
-  return 'Feito: '+(names[d.action]||d.action)+' '+d.task+' · '+(STATE_TXT[d.state]||d.state)+(d.state==='completed'&&DELIV_TXT[d.delivery_decision]?' · '+DELIV_TXT[d.delivery_decision]:'')+(d.action==='reabrir'?' · '+d.attempts_max+' tentativas':'')+(d.cleanup_pending?.length?' · limpeza pendente de '+d.cleanup_pending.length+' worktree(s)':'');
+  return 'Feito: '+(names[d.action]||d.action)+' '+d.task+' · '+(STATE_TXT[d.state]||d.state)+(d.state==='completed'&&DELIV_TXT[d.delivery_decision]?' · '+DELIV_TXT[d.delivery_decision]:'')+(d.action==='reabrir'?' · '+d.attempts_max+' tentativas':'')+(d.cleanup_pending?.length?' · limpeza pendente de '+d.cleanup_pending.length+' worktree(s)':'')+(Array.isArray(d.auto_dispatch)&&d.auto_dispatch.length?' · '+d.auto_dispatch.map(a=>a.task+': '+(AUTO[a.code]||a.code).toLowerCase()).join(' · '):'');
  }
  function draw(d){
   const g=d.gate,gate=$('faGate'),ev=$('faEvidence'),at=$('faAttempts'),ck=$('faCheck');
@@ -1427,13 +1444,15 @@ setQuality();camera(null);
   if(g.accepted)kv(gate,'Aceita pelo gate com',list(g.accepted.evidence_ids),'good');
   kv(gate,'Papel · entrega',d.task.role+' · '+(d.task.state==='completed'||d.task.delivery_decision!=='pending'?DELIV_TXT[d.task.delivery_decision]||d.task.delivery_decision:'entrega ainda não aceita pelo gate'),d.task.state==='completed'&&d.task.delivery_decision==='pending'?'warn':d.task.delivery_decision==='approved'?'good':'');
   if(d.task.waiting_on?.length)kv(gate,'Esperando',d.task.waiting_on.map(w=>w.task+' (falta: '+(MISSING[w.missing]||w.missing)+')').join(' · '),'warn');
+  if(d.auto_dispatch?.code)kv(gate,'Despacho automático',autoText(d.auto_dispatch)+' · '+d.auto_dispatch.message,d.auto_dispatch.code==='dispatched'?'good':'warn');
   if(!d.evidence.length)ev.append(el('p','section-note','Nenhuma evidência registrada.'));
   for(const e of d.evidence)kv(ev,e.id+' · '+e.kind+(e.attempt?' · t'+e.attempt:''),e.result+' · '+e.status.replace('_',' ')+(e.reviewer?' · '+e.reviewer:''),stat[e.status]);
   if(!d.attempts.length)at.append(el('p','section-note','Nenhuma tentativa aberta.'));
   for(const a of d.attempts){kv(at,'Tentativa '+a.number+' · '+a.state,a.agent+' / '+a.model+(a.failure?' · '+a.failure.code:''),a.failure?'warn':'');const p=el('p','section-note',a.worktree+(a.worktree_exists?'':' (removido)'));p.style.overflowWrap='anywhere';at.append(p)}
   if(d.last_check){const c=d.last_check;ck.append(el('h3','','Última verificação'));kv(ck,c.kind+' · '+c.result,'saída '+c.exit_code+' · '+c.lines+' linha(s)',c.result==='pass'?'good':'warn');ck.append(el('pre','',c.tail||'(sem saída)'))}
   acts.replaceChildren();
-  if(!desk.matches)acts.append(el('p','section-note','Neste aparelho as decisões ficam só para leitura. Use o PC com Windows Hello.'));
+  if(REMOTE)acts.append(el('p','section-note','Somente leitura (remoto). Aprovar, reabrir ou cancelar só no PC, com Windows Hello.'));
+  else if(!desk.matches)acts.append(el('p','section-note','Neste aparelho as decisões ficam só para leitura. Use o PC com Windows Hello.'));
   else if(!d.actions.length)acts.append(el('p','section-note','Nenhuma decisão do dono disponível neste estado.'));
   else for(const a of d.actions){const row=el('div','fa-act'),b=el('button','pill',names[a]||a);b.type='button';b.dataset.acao=a;b.onclick=()=>decide(a,row);row.append(b);acts.append(row)}
   box.hidden=false;
@@ -1445,7 +1464,7 @@ setQuality();camera(null);
   catch(e){if(mine===seq){box.hidden=false;acts.replaceChildren();msg.textContent=e.message}}
  }
  async function decide(action,row){
-  if(busy)return;busy=true;box.setAttribute('aria-busy','true');const id=shown;
+  if(busy||REMOTE)return;busy=true;box.setAttribute('aria-busy','true');const id=shown;
   try{
    const p=await call('/api/fabrica/acao/pedir',{project:project||'',task:id,action});
    const tag=el('span','fa-code',p.code);tag.title='Código que aparece no Windows Hello';tag.setAttribute('aria-label','Código de conferência '+p.code.split('').join(' '));row.append(tag);

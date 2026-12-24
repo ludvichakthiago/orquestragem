@@ -17,9 +17,7 @@ DIGEST = {'algorithm': 'sha256', 'value': 'a' * 64}
 PY = sys.executable
 
 
-def git(cwd, *args):
-    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=str(cwd),
-                          check=True, capture_output=True, text=True).stdout
+from git_teste import git  # noqa: E402 (repete uma vez falha passageira e mostra o stderr)
 
 
 

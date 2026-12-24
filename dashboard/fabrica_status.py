@@ -1,9 +1,10 @@
 """Leitura somente consultiva da fabrica para o painel. Sem tokens, segredos, textos de tarefa ou ids de pedido."""
 try:
-    from . import (resource_policy, task_metrics, budget, incidents, quality_gate, roles, painel_acoes)
+    from . import (resource_policy, task_metrics, budget, incidents, quality_gate, roles, painel_acoes,
+                   auto_dispatch)
     from .contracts import ContractError
 except ImportError:
-    import resource_policy, task_metrics, budget, incidents, quality_gate, roles, painel_acoes
+    import resource_policy, task_metrics, budget, incidents, quality_gate, roles, painel_acoes, auto_dispatch
     from contracts import ContractError
 
 MAX_TASKS = 60
@@ -32,6 +33,10 @@ def _tasks(store, project_id):
     by_id = {t['id']: t for t in items}
     groups = {name: [] for name in GROUPS}
     counts = {name: 0 for name in GROUPS}
+    try:
+        auto = auto_dispatch.events(store)
+    except Exception:  # sem eventos de despacho automatico, o quadro continua
+        auto = {}
     for task in items:
         for name, states in GROUPS.items():
             if task['state'] in states:
@@ -46,6 +51,9 @@ def _tasks(store, project_id):
                                          'deps': [short(d['task_id']) for d in task.get('dependencies') or []
                                                   if isinstance(d, dict) and d.get('task_id')],
                                          'waiting_on': painel_acoes.waiting_on(task, by_id),
+                                         'auto': ({'code': auto[task['id']]['code'],
+                                                   'message': auto[task['id']]['message'],
+                                                   'at': auto[task['id']]['at']} if task['id'] in auto else None),
                                          'parent': short(task['parent_task_id']) if task.get('parent_task_id')
                                          else None})
     return groups, counts, [t['id'] for t in items]

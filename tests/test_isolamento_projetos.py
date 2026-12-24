@@ -3,7 +3,6 @@ import gc
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,9 +23,7 @@ SMALL = {'agent': 'hermes', 'model': 'qwen3.5:4b'}
 ERR = (ValueError, ContractError)
 
 
-def git(cwd, *args):
-    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=str(cwd),
-                          check=True, capture_output=True, text=True).stdout
+from git_teste import git  # noqa: E402 (repete uma vez falha passageira e mostra o stderr)
 
 
 def criteria():

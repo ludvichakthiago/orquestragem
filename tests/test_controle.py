@@ -248,5 +248,83 @@ class ControlTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", str(rows))
 
 
+class AgentControlTests(unittest.TestCase):
+    """Remote agent API: registry auth, role x operation matrix, owner-only refusals."""
+    def setUp(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.addCleanup(gc.collect)
+        self.store = panel.contract_runtime.Store(temp / "s.sqlite")
+        self.enterContext(patch.object(panel.contract_runtime, "store", return_value=self.store))
+        self.control = self.enterContext(patch.object(panel, "control", return_value={"ok": True}))
+        reg = panel.agent_registry.register
+        self.tok = {name: reg(self.store, name, roles)["token"] for name, roles in (
+            ("gestor", ["gestor"]), ("exec", ["executor"]), ("rev", ["reviewer"]),
+            ("chk", ["checker"]), ("boss", ["approver"]))}
+        self.catalog = {"a1": {"kind": "Attempt", "data": {"executor": {"agent": "Exec", "model": "m"}}},
+                        "a2": {"kind": "Attempt", "data": {"executor": {"agent": "other", "model": "m"}}}}
+        self.enterContext(patch.object(self.store, "catalog", return_value=self.catalog))
+
+    def call(self, agent, req, token=None):
+        return panel.agent_control(dict(req), agent, self.tok.get(agent) if token is None else token)
+
+    def refused(self, agent, req, token=None):
+        with self.assertRaises(panel.AgentRefused) as cm:
+            self.call(agent, req, token)
+        return str(cm.exception)
+
+    def test_matrix_role_by_operation(self):
+        ops = sorted(set().union(*panel.AGENT_OPS.values()) | panel.OWNER_ONLY | {"push"})
+        for agent, role in (("gestor", "gestor"), ("exec", "executor"), ("rev", "reviewer"), ("chk", "checker")):
+            for op in ops:
+                req = {"action": op, "attempt_id": "a1"}
+                if op in panel.AGENT_OPS[role] and op not in panel.OWNER_ONLY:
+                    self.assertEqual(self.call(agent, req), {"ok": True}, (agent, op))
+                else:
+                    self.refused(agent, req)
+        self.assertFalse(set().union(*panel.AGENT_OPS.values()) & panel.OWNER_ONLY)
+        for op in ("task_create", "task_plan", "task_admit", "route", "dispatch", "dispatch_status",
+                   "gate_evaluate", "gate_apply", "context_save", "handoff_check", "incident_report", "rule_propose"):
+            self.assertIn(op, panel.AGENT_OPS["gestor"])
+        names = set(panel.ENGINE_OPS) | set(panel.dispatcher.OPS) | {
+            "task_plan", "task_admit", "send", "poll", "reconcile", "mode", "load", "unload", "diff",
+            "project", "workers", "overview"}
+        self.assertLessEqual(set().union(*panel.AGENT_OPS.values()) | panel.OWNER_ONLY, names)
+
+    def test_owner_only_refused_for_every_role(self):
+        for op in sorted(panel.OWNER_ONLY):
+            for agent in self.tok:
+                self.assertIn("dono", self.refused(agent, {"action": op}))
+        self.control.assert_not_called()
+
+    def test_remote_approver_refused(self):
+        self.assertIn("inválida", self.refused("boss", {"action": "task_plan"}))
+        self.assertIn("dono", self.refused("gestor", {"action": "gate_apply", "approver_id": "boss"}))
+        for op in ("budget_grant", "rule_approve", "package_approve", "rollback"):
+            self.refused("boss", {"action": op, "approver_id": "boss", "token": self.tok["boss"]})
+        self.control.assert_not_called()
+
+    def test_bad_credentials(self):
+        self.assertIn("inválida", self.refused("gestor", {"action": "task_plan"}, token="x" * 43))
+        self.assertIn("inválida", self.refused("ghost", {"action": "task_plan"}, token="x" * 43))
+        self.control.assert_not_called()
+
+    def test_executor_only_on_own_attempt(self):
+        self.assertEqual(self.call("exec", {"action": "attempt_report", "attempt_id": "a1"}), {"ok": True})
+        for ident in ("a2", "missing", None, 7):
+            self.assertIn("executor", self.refused("exec", {"action": "attempt_report", "attempt_id": ident}))
+        self.refused("exec", {"action": "metrics_record", "attempt_id": "a2"})
+        self.refused("exec", {"action": "resource_reserve", "attempt_id": "a2"})
+        self.assertEqual(self.call("exec", {"action": "resource_usage"}), {"ok": True})
+
+    def test_identity_comes_from_headers(self):
+        self.call("rev", {"action": "gate_review", "attempt_id": "a1", "agent_id": "gestor", "token": "forged"})
+        sent = self.control.call_args[0][0]
+        self.assertEqual((sent["agent_id"], sent["token"]), ("rev", self.tok["rev"]))
+        self.call("gestor", {"action": "context_save", "author": "owner", "token": "x"})
+        sent = self.control.call_args[0][0]
+        self.assertEqual(sent["author"], "gestor")
+        self.assertNotIn("token", sent)
+
+
 if __name__ == "__main__":
     unittest.main()

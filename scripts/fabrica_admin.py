@@ -2,7 +2,8 @@
 
   init                      cria a chave de assinatura e os perfis de teste padrao (nunca sobrescreve)
   agents                    lista agentes registrados (sem segredos)
-  agent-add NOME --roles r [--family F]  registra agente (reviewer, executor ou ambos) e grava o token
+  agent-add NOME --roles r [--family F]  registra agente (executor, reviewer, approver, gestor, checker;
+                            separados por virgula) e grava o token
                             em arquivo; --family declara a familia do modelo (exigida para security)
   agent-family NOME F       define a familia de um agente ja registrado
   agent-rotate NOME         gera novo token e substitui o arquivo
@@ -44,7 +45,7 @@ def run(args):
     if args.cmd == 'agents':
         return {'agents': agent_registry.list_agents(store)}
     if args.cmd == 'agent-add':
-        made = agent_registry.register(store, args.name, args.roles.split(','), family=args.family)
+        made = agent_registry.register(store, args.name, [r.strip() for r in args.roles.split(',') if r.strip()], family=args.family)
         path = agent_registry.write_token_file(args.tokens, made['agent_id'], made['token'])
         return {'agent_id': made['agent_id'], 'roles': made['roles'], 'family': made['family'],
                 'token_file': str(path)}
@@ -70,7 +71,8 @@ def main(argv=None):
     p.add_argument('--db', default=str(BOOK)); p.add_argument('--tokens', default=str(TOKENS))
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('init'); sub.add_parser('agents')
-    add = sub.add_parser('agent-add'); add.add_argument('name'); add.add_argument('--roles', required=True)
+    add = sub.add_parser('agent-add'); add.add_argument('name'); add.add_argument('--roles', required=True,
+                    help='papeis separados por virgula: ' + ','.join(sorted(agent_registry.ROLES)))
     add.add_argument('--family', choices=FAMILIES, help='familia do modelo do agente, definida pelo dono')
     fam = sub.add_parser('agent-family'); fam.add_argument('name'); fam.add_argument('family', choices=FAMILIES)
     for name in ('agent-rotate', 'agent-disable'):

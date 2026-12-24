@@ -1,5 +1,6 @@
 """Agent registry: token auth, lockout, persistence, secrecy."""
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -99,6 +100,78 @@ class AgentRegistryTests(unittest.TestCase):
         self.assertEqual(p.read_text(), self.reg['token'])
         ar.write_token_file(d, 'codex', 'other', replace=True)
         self.assertEqual(p.read_text(), 'other')
+
+    def test_new_roles_gestor_and_checker(self):
+        g = ar.register(self.store, 'Hermes', ['gestor'])
+        c = ar.register(self.store, 'Juiz', ['checker', 'reviewer'])
+        self.assertEqual(ar.authenticate(self.store, 'hermes', g['token'], 'gestor'), 'hermes')
+        self.assertEqual(ar.authenticate(self.store, 'juiz', c['token'], 'checker'), 'juiz')
+        self.assertEqual(self.msg('hermes', g['token'], 'executor'), 'invalid agent credentials')
+        with self.assertRaises(ContractError):
+            ar.register(self.store, 'x', ['root'])
+
+    def test_authenticate_any(self):
+        g = ar.register(self.store, 'Hermes', ['gestor', 'approver'])
+        self.assertEqual(ar.authenticate_any(self.store, 'hermes', g['token'], ('gestor', 'executor', 'checker')),
+                         ('hermes', ['gestor']))
+        self.assertEqual(ar.authenticate_any(self.store, 'codex', self.reg['token'], ('executor', 'reviewer')),
+                         ('codex', ['executor', 'reviewer']))
+        for args in (('hermes', g['token'], ('executor',)), ('hermes', 'bad', ('gestor',)),
+                     ('ghost', 'x', ('gestor',)), ('hermes', g['token'], ('root',)), ('hermes', g['token'], ())):
+            with self.assertRaises(ContractError) as cm:
+                ar.authenticate_any(self.store, *args)
+            self.assertEqual(str(cm.exception), 'invalid agent credentials')
+
+    def test_authenticate_any_counts_failures(self):
+        g = ar.register(self.store, 'Hermes', ['gestor'])
+        for _ in range(ar.MAX_FAILURES):
+            with self.assertRaises(ContractError):
+                ar.authenticate_any(self.store, 'hermes', 'wrong', ('gestor',), now=T0)
+        with self.assertRaises(ContractError):  # locked, even with the right token
+            ar.authenticate_any(self.store, 'hermes', g['token'], ('gestor',), now=T0)
+        self.assertEqual(ar.authenticate_any(self.store, 'hermes', g['token'], ('gestor',),
+                                             now=T0 + timedelta(seconds=ar.LOCK_SECONDS + 1)), ('hermes', ['gestor']))
+
+    def test_cli_sends_agent_headers_without_printing_token(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+        import fabrica
+        import fabrica_admin
+        from unittest.mock import patch
+        import io
+        from contextlib import redirect_stdout
+        tokens = self.root / 'tokens'
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(fabrica_admin.main(['--db', str(self.path), '--tokens', str(tokens),
+                                                 'agent-add', 'Hermes', '--roles', 'gestor, checker']), 0)
+        made = json.loads(out.getvalue())
+        self.assertEqual(made['roles'], ['checker', 'gestor'])
+        token = Path(made['token_file']).read_text()
+        self.assertNotIn(token, out.getvalue())
+        self.assertEqual(fabrica.agent_headers({}), {})
+        env = {'ORQ_AGENTE_TOKEN_FILE': made['token_file']}
+        self.assertEqual(fabrica.agent_headers(env), {'X-Orq-Agente': 'hermes', 'Authorization': 'Bearer ' + token})
+        self.assertEqual(fabrica.agent_headers(dict(env, ORQ_AGENTE='Hermes'))['X-Orq-Agente'], 'Hermes')
+        sent = {}
+
+        class Reply(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(request, timeout):
+            sent.update(request.header_items())
+            sent['body'] = request.data
+            return Reply(b'{"ok": 1}')
+        with patch.dict(fabrica.os.environ, env), patch.object(fabrica.urllib.request, 'urlopen', fake):
+            self.assertEqual(fabrica.call({'action': 'task_plan'}), {'ok': 1})
+        self.assertEqual(sent['Authorization'], 'Bearer ' + token)
+        self.assertNotIn(token.encode(), sent['body'])
+        with patch.dict(fabrica.os.environ, {'ORQ_AGENTE_TOKEN_FILE': str(self.root / 'missing.token')}):
+            result = fabrica.call({'action': 'task_plan'})
+        self.assertIn('ilegivel', result['error'])
 
 
 if __name__ == '__main__':
