@@ -16,6 +16,7 @@ function Get-HermesPreloadMode {
     return 'demand'
 }
 
+$script:HermesManagedModels=@('qwen3.5:9b-hermes-fast', 'gemma4:12b-worker-local', 'qwen3.5:4b-worker-local', 'qwen2.5-coder:14b')
 function Get-HermesModelAction {
     param(
         [bool] $OrcaOpen,
@@ -25,7 +26,7 @@ function Get-HermesModelAction {
     )
     $manager='qwen3.5:9b-hermes-fast'
     $reviewer='gemma4:12b-worker-local'
-    $managed=@($manager, $reviewer, 'qwen3.5:4b-worker-local', 'qwen2.5-coder:14b')
+    $managed=$script:HermesManagedModels
     if (!$OrcaOpen) {
         foreach ($entry in $Loaded) {
             if ($entry.name -in $managed) {
@@ -68,7 +69,8 @@ function Get-HermesRetryDelay {
 # Factory guard. Ollama /api/ps omits a model that is still loading, so an empty
 # list does not mean an idle GPU: warming the manager then evicts the gestor or
 # the dispatcher's coder mid-load. The monitor yields to the factory baton, to
-# live Attempts, to Hermes CLIs on another model and to VRAM already in use.
+# live Attempts, to Hermes CLIs on another model, to a foreign model seen in the
+# last 10 min, to VRAM already in use and to VRAM still growing with /api/ps empty.
 $script:HermesDefaultModel='qwen3.5:9b-hermes-fast'
 $script:HermesFactoryQuery=@'
 import json, pathlib, sqlite3, sys
@@ -93,9 +95,30 @@ try:
 except Exception:
     print('null')
 '@
+# Memory across polls (measured 24/12: a gestor on qwen3.8:27b expired while idle,
+# the monitor warmed the manager, and each 27b reload was evicted mid-load because
+# a loading model is missing from /api/ps). ForeignAt: last poll that saw a model
+# outside $HermesManagedModels. EmptyAt/EmptyUsedMiB: last VRAM sample taken with
+# /api/ps empty. LoadAt: last time VRAM grew with /api/ps empty (a load elsewhere).
+$script:HermesForeignHoldMinutes=10
+$script:HermesLoadHoldSeconds=120
+$script:HermesSampleMaxSeconds=60
+$script:HermesLoadGrowthMiB=512
+$script:HermesGuardMemory=@{ForeignAt=$null; ForeignModel=$null; EmptyAt=$null; EmptyUsedMiB=-1; LoadAt=$null}
+# Called every poll, whatever the action: Get-HermesModelAction already yields
+# nothing while a foreign model is loaded, so this is the only place it is seen.
+function Update-HermesGuardMemory {
+    param([hashtable] $Memory, [object[]] $Loaded, [datetimeoffset] $Now = [datetimeoffset]::Now)
+    $foreign=@($Loaded | Where-Object { $_ -and $_.name -and $_.name -notin $script:HermesManagedModels })
+    if ($foreign.Count) { $Memory.ForeignAt=$Now; $Memory.ForeignModel=[string]$foreign[0].name }
+    # A sample is only comparable with another taken while /api/ps was empty.
+    if (@($Loaded).Count) { $Memory.EmptyAt=$null; $Memory.EmptyUsedMiB=-1 }
+}
 # Pure decision. Returns why the action must not run, or nothing.
 # baton/attempt: the dispatcher owns the GPU, so never warm nor unload.
-# cli/vram: a load is in progress elsewhere, so never warm (unloads still apply).
+# cli/recent/vram/settle/loading: a load is in progress elsewhere or a foreign
+# workload is between requests, so never warm (unloads still apply).
+# Without -Memory the cross-poll checks (recent/settle/loading) are skipped.
 function Get-HermesBlockReason {
     param(
         [hashtable] $Action,
@@ -104,14 +127,24 @@ function Get-HermesBlockReason {
         [object[]] $Loaded,
         [double] $UsedMiB = -1,
         [double] $TotalMiB = -1,
-        [double] $NeedBytes = 0
+        [double] $NeedBytes = 0,
+        [hashtable] $Memory,
+        [datetimeoffset] $Now = [datetimeoffset]::Now
     )
     if ($Factory -and $Factory.holder) { return 'baton' }
     if ($Factory -and [int]$Factory.live -gt 0) { return 'attempt' }
     if ($Action -and $Action.keep_alive -eq 0) { return }
     if (@($CliModels | Where-Object { $_ }).Count) { return 'cli' }
-    if ($Action -and !@($Loaded).Count -and $UsedMiB -ge 0 -and $TotalMiB -gt 0 -and $NeedBytes -gt 0 -and
-        $UsedMiB -gt ($TotalMiB - $NeedBytes/1MB)) { return 'vram' }
+    if (!$Action) { return }
+    if ($Memory -and $Memory.ForeignAt -and ($Now - [datetimeoffset]$Memory.ForeignAt).TotalMinutes -lt $script:HermesForeignHoldMinutes) { return 'recent' }
+    if (@($Loaded).Count -or $UsedMiB -lt 0) { return }
+    if ($TotalMiB -gt 0 -and $NeedBytes -gt 0 -and $UsedMiB -gt ($TotalMiB - $NeedBytes/1MB)) { return 'vram' }
+    if (!$Memory) { return }
+    if ($Memory.LoadAt -and ($Now - [datetimeoffset]$Memory.LoadAt).TotalSeconds -lt $script:HermesLoadHoldSeconds) { return 'loading' }
+    # Early in a load VRAM is still low: warm only after a second empty sample shows no growth.
+    if (!$Memory.EmptyAt -or [double]$Memory.EmptyUsedMiB -lt 0 -or
+        ($Now - [datetimeoffset]$Memory.EmptyAt).TotalSeconds -gt $script:HermesSampleMaxSeconds) { return 'settle' }
+    if ($UsedMiB - [double]$Memory.EmptyUsedMiB -ge $script:HermesLoadGrowthMiB) { return 'loading' }
 }
 # Models requested with -m/--model by Hermes CLI command lines, other than the default.
 function Get-HermesCliModels {
@@ -169,20 +202,34 @@ function Get-HermesModelTags {
 }
 # Gathers the facts best-effort and never throws: a failed probe counts as no block.
 function Get-HermesGuardReason {
-    param([hashtable] $Action, [object[]] $Loaded)
+    param(
+        [hashtable] $Action,
+        [object[]] $Loaded,
+        [hashtable] $Memory = $script:HermesGuardMemory,
+        [datetimeoffset] $Now = [datetimeoffset]::Now
+    )
     try {
         $factory=$null; $cli=@(); $used=-1; $total=-1; $need=0
         try { $factory=Get-HermesFactoryState } catch {}
         $early=Get-HermesBlockReason -Action $Action -Factory $factory -Loaded $Loaded
         if ($early -or ($Action -and $Action.keep_alive -eq 0)) { return $early }
         try { $cli=@(Get-HermesCliModels -CommandLines @(Get-HermesCliCommandLines)) } catch {}
+        $sampled=$false
         if ($Action -and !@($Loaded).Count -and !$cli.Count) {
-            try { $gpu=@(Get-HermesGpuMemory); if ($gpu.Count -eq 2) { $used=$gpu[0]; $total=$gpu[1] } } catch {}
+            try { $gpu=@(Get-HermesGpuMemory); if ($gpu.Count -eq 2) { $used=[double]$gpu[0]; $total=[double]$gpu[1]; $sampled=$true } } catch {}
             $tags=$null
             try { $tags=@(Get-HermesModelTags) } catch {}
             $need=Get-HermesModelNeedBytes -Model $Action.model -Tags $tags
         }
-        Get-HermesBlockReason -Action $Action -Factory $factory -CliModels $cli -Loaded $Loaded -UsedMiB $used -TotalMiB $total -NeedBytes $need
+        $reason=Get-HermesBlockReason -Action $Action -Factory $factory -CliModels $cli -Loaded $Loaded -UsedMiB $used -TotalMiB $total -NeedBytes $need -Memory $Memory -Now $Now
+        if ($Memory -and $sampled) {
+            # Only measured growth starts the hold; the hold itself never extends it.
+            if ($Memory.EmptyAt -and [double]$Memory.EmptyUsedMiB -ge 0 -and
+                ($Now - [datetimeoffset]$Memory.EmptyAt).TotalSeconds -le $script:HermesSampleMaxSeconds -and
+                $used - [double]$Memory.EmptyUsedMiB -ge $script:HermesLoadGrowthMiB) { $Memory.LoadAt=$Now }
+            $Memory.EmptyAt=$Now; $Memory.EmptyUsedMiB=$used
+        }
+        $reason
     } catch { return }
 }
 # Allow tests to import the policy without starting a monitor, WSL or Ollama.
@@ -381,6 +428,7 @@ while ($true) {
             Start-HermesKeepAlive
         }
         $loaded=@(Get-LoadedModels)
+        Update-HermesGuardMemory -Memory $script:HermesGuardMemory -Loaded $loaded
         # Consume completion only after Ollama confirms the reviewer is resident.
         $startPath=Join-Path $PSScriptRoot 'coder-started.stamp'
         $endPath=Join-Path $PSScriptRoot 'coder-finished.stamp'

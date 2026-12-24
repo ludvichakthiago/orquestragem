@@ -270,4 +270,94 @@ $script:n += 3
 $mon = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../assets/scripts/hermes-vram.ps1') -Raw
 if ($mon -match 'gateway\s+(ensure|stop|start|run)\b' -or $mon -match 'Ensure-HermesGateway|Stop-HermesGateway') { throw 'Monitor ainda e dono do gateway' }
 $script:n++
+
+# guardiao.log: texto protegido (uma linha, sem tokens, limitado).
+$p = Protect-LogTexto "falhou`r`nGH_TOKEN=ghp_abcdefghijklmnop token: xyz123 Authorization: Bearer abc.def senha=segredo1 sk-abcdef123456"
+if ($p -match "[`r`n]" -or $p -match 'ghp_abcdef|xyz123|abc\.def|segredo1|sk-abcdef') { throw "Log com segredo: $p" }
+if ($p -notmatch '^falhou ') { throw "Texto do log perdido: $p" }
+if ((Protect-LogTexto ('x' * 1000)).Length -gt 403) { throw 'Log sem limite de tamanho' }
+if ((Protect-LogTexto $null) -ne '') { throw 'Texto nulo' }
+$script:n += 4
+
+# guardiao.log: DryRun nao grava; rotacao para .1 ao passar do limite.
+$EstadoDir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-log-" + [guid]::NewGuid().ToString('N'))
+$logF = Join-Path $EstadoDir 'guardiao.log'
+try {
+    $DryRun = $true; Write-GuardiaoLog 'inicio' 'x'; $DryRun = $false
+    if (Test-Path $EstadoDir) { throw 'DryRun gravou guardiao.log' }
+    $limite = $script:LogMaxBytes; $script:LogMaxBytes = 300
+    for ($k = 0; $k -lt 12; $k++) { Write-GuardiaoLog 'teste' ('linha ' + $k + ' ' + ('y' * 40)) }
+    $script:LogMaxBytes = $limite
+    if (-not (Test-Path ($logF + '.1'))) { throw 'Log nao girou' }
+    # Confere antes de cada escrita: cada arquivo passa do limite no maximo por uma linha.
+    if ((Get-Item $logF).Length -gt 450 -or (Get-Item ($logF + '.1')).Length -gt 450 -or (Get-Item ($logF + '.1')).Length -lt 300) { throw 'Rotacao com tamanho errado' }
+    if (@(Get-ChildItem $EstadoDir -Filter 'guardiao.log*').Count -ne 2) { throw 'Rotacao deve manter so um arquivo antigo' }
+    $b = [IO.File]::ReadAllBytes($logF); if ($b[0] -eq 0xEF) { throw 'guardiao.log com BOM' }
+    if ((Get-Content $logF -TotalCount 1) -notmatch '^\d{4}-\d\d-\d\dT\S+ pid=\d+ teste linha \d+') { throw "Formato da linha: $(Get-Content $logF -TotalCount 1)" }
+
+    # Tratador C# dos sinais do console anota CTRL_CLOSE (o caso de 0xC000013A).
+    Remove-Item $logF, ($logF + '.1') -Force
+    Register-GuardiaoSinais
+    if (-not ('OrquestragemGuardiaoSinal' -as [type])) { throw 'Tipo do tratador de sinais nao carregou' }
+    [void][OrquestragemGuardiaoSinal]::Tratar(2)
+    if ([OrquestragemGuardiaoSinal]::Tratar(0)) { throw 'Tratador deve manter o comportamento padrao (false)' }
+    $txt = Get-Content $logF -Raw
+    if ($txt -notmatch 'sinal CTRL_CLOSE_EVENT' -or $txt -notmatch 'sinal CTRL_C_EVENT') { throw "Sinal nao anotado: $txt" }
+    if ([OrquestragemGuardiaoSinal]::Nome(6) -ne 'CTRL_SHUTDOWN_EVENT' -or [OrquestragemGuardiaoSinal]::Nome(5) -ne 'CTRL_LOGOFF_EVENT') { throw 'Nomes dos sinais' }
+} finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
+$script:n += 9
+
+# Invoke-CicloWatch com mocks: inicio, acoes Subir/Parar, fim normal; excecao com mensagem e linha.
+$EstadoDir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-watchlog-" + [guid]::NewGuid().ToString('N'))
+$logF = Join-Path $EstadoDir 'guardiao.log'
+$script:MutexNome = 'Local\OrquestragemCicloTeste-' + [guid]::NewGuid().ToString('N')
+$IntervaloSegundos = 0
+function Register-GuardiaoSinais { $script:sinais++ }
+function Get-GuardiaoOrigem { 'ppid=1 pai=teste.exe' }
+$script:passos = @('Subir', 'Nada', 'Parar'); $script:k = 0; $script:sinais = 0
+function Invoke-CicloPasso { param([hashtable] $Estado, [datetime] $Agora) $script:k++; $script:passos[$script:k - 1] }
+try {
+    $MaxIteracoes = 3
+    Invoke-CicloWatch
+    $ls = @(Get-Content $logF)
+    $ev = @($ls | ForEach-Object { ($_ -split ' ')[2] })
+    if (($ev -join ',') -ne 'inicio,acao,acao,fim') { throw "Eventos do log: $($ev -join ',')" }
+    if ($ls[0] -notmatch 'inicio ppid=1 pai=teste\.exe intervalo=0s' -or $ls[1] -notmatch 'acao Subir$' -or $ls[2] -notmatch 'acao Parar$') { throw "Linhas: $($ls -join ' | ')" }
+    if ($ls[3] -notmatch 'fim normal \(MaxIteracoes=3\)$') { throw "Fim normal: $($ls[3])" }
+    if ($script:sinais -ne 1) { throw 'Watch deve registrar o tratador de sinais' }
+    # Excecao: anotada com tipo, mensagem e linha, sem segredo; o fim diz excecao e o erro sobe.
+    Remove-Item $logF
+    function Invoke-CicloPasso { param([hashtable] $Estado, [datetime] $Agora) throw 'falha simulada token=abc123' }
+    $subiu = $false
+    try { Invoke-CicloWatch } catch { $subiu = $_.Exception.Message -match 'falha simulada' }
+    if (-not $subiu) { throw 'Excecao do -Watch deve subir' }
+    $ls = @(Get-Content $logF)
+    $ex = @($ls | Where-Object { $_ -match ' excecao ' })
+    if ($ex.Count -ne 1 -or $ex[0] -notmatch 'falha simulada token=\*\*\*' -or $ex[0] -notmatch 'linha test_orca_ciclo\.ps1:\d+: ') { throw "Excecao no log: $($ls -join ' | ')" }
+    if ($ex[0] -match 'abc123') { throw 'Segredo da excecao no log' }
+    if ($ls[-1] -notmatch ' fim excecao$') { throw "Fim apos excecao: $($ls[-1])" }
+    # Mutex liberado mesmo apos excecao: uma nova volta roda.
+    $script:passos = @('Nada'); $script:k = 0; $MaxIteracoes = 1
+    function Invoke-CicloPasso { param([hashtable] $Estado, [datetime] $Agora) $script:k++; $script:passos[$script:k - 1] }
+    Invoke-CicloWatch
+    if ((Get-Content $logF -Tail 1) -notmatch 'fim normal') { throw 'Mutex nao foi liberado apos a excecao' }
+} finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue; $MaxIteracoes = 0 }
+$script:n += 10
+
+# Tarefa do guardiao: logon + repeticao sem fim, IgnoreNew, sem limite, nao para na bateria.
+$def = New-TarefaGuardiaoDefinicao -Script 'C:\x\orca_ciclo.ps1' -Inicio $t0
+if (@($def.Triggers).Count -ne 2) { throw "Gatilhos: $(@($def.Triggers).Count)" }
+foreach ($tg in $def.Triggers) {
+    if ($tg.Repetition.Interval -ne 'PT5M' -or $tg.Repetition.Duration) { throw "Repeticao: $($tg.Repetition.Interval) $($tg.Repetition.Duration)" }
+}
+if ($def.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger' -or $def.Triggers[1].CimClass.CimClassName -ne 'MSFT_TaskTimeTrigger') { throw 'Tipos dos gatilhos' }
+$cf = $def.Settings
+if ($cf.MultipleInstances -ne 'IgnoreNew' -or $cf.ExecutionTimeLimit -ne 'PT0S' -or $cf.DisallowStartIfOnBatteries -or $cf.StopIfGoingOnBatteries) { throw 'Configuracao da tarefa' }
+if ($cf.RestartCount -ne 3 -or $cf.RestartInterval -ne 'PT1M' -or $cf.RunOnlyIfIdle) { throw 'Reinicio/ociosidade' }
+$ac = $def.Actions[0]
+if ($ac.Execute -notmatch 'WindowsPowerShell\\v1\.0\\powershell\.exe$' -or $ac.Arguments -notmatch '-NonInteractive -WindowStyle Hidden' -or $ac.Arguments -notmatch '-File "C:\\x\\orca_ciclo\.ps1" -Watch$') { throw "Acao: $($ac.Arguments)" }
+if ($def.Principal.LogonType -ne 'Interactive' -or $def.Principal.RunLevel -ne 'Limited') { throw 'Principal da tarefa' }
+$out = & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot '../scripts/orca_ciclo.ps1') -InstalarTarefa -DryRun | Out-String
+if ($out -notmatch '\[DryRun\] registraria OrquestragemOrcaCiclo' -or $out -notmatch 'PT5M') { throw "DryRun da tarefa: $out" }
+$script:n += 9
 "OK: $script:n verificacoes"

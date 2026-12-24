@@ -12,7 +12,11 @@
 #   -SairModoJogo apaga a marca; o -Watch sobe tudo de novo se o Orca estiver aberto.
 #                 A marca nao sobrevive a reinicializacao: anterior ao boot atual e descartada.
 #   -InstalarAtalhos cria os atalhos "Modo jogo" e "Voltar da fabrica" (padrao: Area de Trabalho).
+#   -InstalarTarefa (re)registra a tarefa OrquestragemOrcaCiclo: logon + repeticao a cada 5 min
+#                 (idempotente: IgnoreNew + mutex). RestartOnFailure nao cobre saida com codigo
+#                 diferente de zero (ex.: 0xC000013A), a repeticao sim.
 #   -DryRun so imprime o que faria. Sem nenhum modo, apenas define funcoes (testes).
+# O -Watch registra inicio, fim, excecao e sinal do console em guardiao.log no EstadoDir (rotativo).
 # Arquivo ASCII e sem BOM de proposito (PowerShell 5.1 le sem BOM como ANSI).
 param(
     [switch] $Start,
@@ -24,6 +28,7 @@ param(
     [switch] $Forcar,
     [switch] $Notificar,
     [switch] $InstalarAtalhos,
+    [switch] $InstalarTarefa,
     [string] $AtalhosDir = '',
     [int] $DebounceSegundos = 20,
     [int] $IntervaloSegundos = 5,
@@ -40,6 +45,10 @@ $script:HermesCli = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
 $script:HermesHome = Join-Path $env:LOCALAPPDATA 'hermes'
 $script:GatewayPrazoSegundos = 60     # prazo do stop gracioso antes de forcar
 $script:GatewayEnsure = $null         # processo do ultimo 'gateway ensure' em andamento
+$script:MutexNome = 'Local\OrquestragemCiclo'
+$script:LogMaxBytes = 262144          # guardiao.log gira para guardiao.log.1 ao passar disso
+$script:TarefaNome = 'OrquestragemOrcaCiclo'
+$script:TarefaRepeticaoMinutos = 5
 
 # ---------- Logica pura (sem efeitos colaterais) ----------
 
@@ -188,6 +197,39 @@ function Get-AtalhosSpec {
     )
 }
 
+# Texto seguro para o guardiao.log: uma linha, tamanho limitado, sem tokens nem valores de chave.
+function Protect-LogTexto {
+    param([string] $Texto, [int] $Max = 400)
+    if (-not $Texto) { return '' }
+    $t = $Texto -replace '[\r\n\t]+', ' '
+    $t = $t -replace '(?i)\b(gh[pousr]_|github_pat_|sk-|xox[abpr]-)[A-Za-z0-9_\-]{4,}', '$1***'
+    $t = $t -replace '(?i)\bbearer\s+[^\s";,]+', 'Bearer ***'
+    $t = $t -replace '(?i)\b(token|senha|password|secret|api[_-]?key|authorization)(\s*[=:]\s*)("?)[^\s";,]+', '$1$2$3***'
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max) + '...' }
+    return $t
+}
+
+# Definicao da tarefa agendada do guardiao (dados puros; Install-TarefaGuardiao registra).
+# RestartOnFailure so reage a falha ao iniciar, nao a processo que sai com codigo != 0
+# (comprovado em 24/12/2026: saida 0xC000013A com RestartCount=3 nao foi reiniciada).
+# Por isso a repeticao: a cada N min o agendador tenta iniciar; IgnoreNew descarta enquanto o
+# -Watch vive e o mutex do script cobre uma instancia iniciada fora da tarefa.
+function Get-TarefaGuardiaoSpec {
+    param([string] $Script, [int] $RepeticaoMinutos = 5,
+        [string] $PowerShell = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+    return @{
+        nome = 'OrquestragemOrcaCiclo'
+        executavel = $PowerShell
+        argumentos = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Script`" -Watch"
+        descricao = 'Guardiao: fabrica so roda com o Orca aberto (scripts/orca_ciclo.ps1 -Watch). Repete a cada ' + $RepeticaoMinutos + ' min para voltar sozinho se sair.'
+        repeticaoMinutos = $RepeticaoMinutos
+        multiplasInstancias = 'IgnoreNew'
+        limiteExecucao = [TimeSpan]::Zero
+        reinicioQuantidade = 3
+        reinicioIntervaloMinutos = 1
+    }
+}
+
 # ---------- Efeitos colaterais ----------
 
 function Write-Sem-Bom {
@@ -195,6 +237,92 @@ function Write-Sem-Bom {
     $dir = Split-Path -Parent $Caminho
     if (!(Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     [IO.File]::WriteAllText($Caminho, $Texto, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Get-GuardiaoLogCaminho { return (Join-Path $EstadoDir 'guardiao.log') }
+
+# Uma linha por evento; so .NET (funciona no finally de um pipeline sendo parado). Nunca lanca.
+function Write-GuardiaoLog {
+    param([string] $Evento, [string] $Texto = '')
+    if ($DryRun) { return }
+    try {
+        $f = Get-GuardiaoLogCaminho
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $f))
+        if ([IO.File]::Exists($f) -and (New-Object IO.FileInfo($f)).Length -ge $script:LogMaxBytes) {
+            $velho = $f + '.1'
+            if ([IO.File]::Exists($velho)) { [IO.File]::Delete($velho) }
+            [IO.File]::Move($f, $velho)
+        }
+        $linha = ('{0} pid={1} {2} {3}' -f (Get-Date).ToString('o'), $PID, $Evento, (Protect-LogTexto $Texto)).TrimEnd()
+        [IO.File]::AppendAllText($f, $linha + "`r`n", (New-Object Text.UTF8Encoding($false)))
+    } catch { }
+}
+
+# Sinais do console (Ctrl+C, Ctrl+Break, fechamento do console, logoff, desligamento) chegam numa
+# thread do sistema, fora do runspace: o tratador e C# e so anota no log. Devolve false para manter
+# o comportamento padrao (CTRL_CLOSE/LOGOFF/SHUTDOWN encerram com 0xC000013A, sem passar pelo finally).
+$script:SinalCs = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class OrquestragemGuardiaoSinal {
+    public delegate bool Tratador(uint tipo);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleCtrlHandler(Tratador h, bool adicionar);
+    static Tratador manter;
+    static string caminho;
+    static readonly object trava = new object();
+    public static string Nome(uint t) {
+        switch (t) {
+            case 0: return "CTRL_C_EVENT";
+            case 1: return "CTRL_BREAK_EVENT";
+            case 2: return "CTRL_CLOSE_EVENT";
+            case 5: return "CTRL_LOGOFF_EVENT";
+            case 6: return "CTRL_SHUTDOWN_EVENT";
+            default: return "CTRL_" + t;
+        }
+    }
+    public static bool Registrar(string arquivo) {
+        caminho = arquivo;
+        if (manter != null) return true;
+        manter = new Tratador(Tratar);
+        return SetConsoleCtrlHandler(manter, true);
+    }
+    public static bool Tratar(uint tipo) {
+        try {
+            lock (trava) {
+                File.AppendAllText(caminho, DateTime.Now.ToString("o") + " pid=" + System.Diagnostics.Process.GetCurrentProcess().Id
+                    + " sinal " + Nome(tipo) + " (encerramento pelo console; codigo esperado 0xC000013A)\r\n", new UTF8Encoding(false));
+            }
+        } catch { }
+        return false;
+    }
+}
+'@
+$script:SaidaEventoRegistrado = $false
+
+function Register-GuardiaoSinais {
+    try {
+        if (-not ('OrquestragemGuardiaoSinal' -as [type])) { Add-Type -TypeDefinition $script:SinalCs -ErrorAction Stop }
+        if (-not [OrquestragemGuardiaoSinal]::Registrar((Get-GuardiaoLogCaminho))) { Write-GuardiaoLog 'aviso' 'SetConsoleCtrlHandler falhou: sinais do console nao serao anotados' }
+    } catch { Write-GuardiaoLog 'aviso' "sinais do console nao monitorados: $($_.Exception.Message)" }
+    if (-not $script:SaidaEventoRegistrado) {
+        try {
+            $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -MessageData (Get-GuardiaoLogCaminho) -Action {
+                try { [IO.File]::AppendAllText([string]$Event.MessageData, ((Get-Date).ToString('o') + " pid=$PID host-saindo PowerShell.Exiting`r`n")) } catch { }
+            }
+            $script:SaidaEventoRegistrado = $true
+        } catch { }
+    }
+}
+
+function Get-GuardiaoOrigem {
+    try {
+        $pp = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId
+        $pai = Get-CimInstance Win32_Process -Filter "ProcessId=$pp" -ErrorAction SilentlyContinue
+        return "ppid=$pp pai=$(if ($pai) { $pai.Name } else { '?' })"
+    } catch { return 'ppid=?' }
 }
 
 function Test-OrcaAberto {
@@ -311,6 +439,36 @@ function Install-Atalhos {
         $feitos += $lnk
     }
     return $feitos
+}
+
+# Objeto da tarefa (New-ScheduledTask, sem registrar): logon + repeticao, mais um gatilho de horario
+# com a mesma repeticao para valer ja na sessao atual (mesmo padrao de HermesLocalWSLKeepAlive).
+function New-TarefaGuardiaoDefinicao {
+    param([string] $Script = (Join-Path $PSScriptRoot 'orca_ciclo.ps1'), [datetime] $Inicio = (Get-Date),
+        [string] $Usuario = "$env:USERDOMAIN\$env:USERNAME")
+    $s = Get-TarefaGuardiaoSpec -Script $Script -RepeticaoMinutos $script:TarefaRepeticaoMinutos
+    $intervalo = New-TimeSpan -Minutes $s.repeticaoMinutos
+    $periodico = New-ScheduledTaskTrigger -Once -At $Inicio -RepetitionInterval $intervalo
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User $Usuario
+    $logon.Repetition = $periodico.Repetition
+    $acao = New-ScheduledTaskAction -Execute $s.executavel -Argument $s.argumentos
+    $cfg = New-ScheduledTaskSettingsSet -MultipleInstances $s.multiplasInstancias -ExecutionTimeLimit $s.limiteExecucao `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+        -RestartCount $s.reinicioQuantidade -RestartInterval (New-TimeSpan -Minutes $s.reinicioIntervaloMinutos)
+    $quem = New-ScheduledTaskPrincipal -UserId $Usuario -LogonType Interactive -RunLevel Limited
+    return (New-ScheduledTask -Action $acao -Trigger @($logon, $periodico) -Settings $cfg -Principal $quem -Description $s.descricao)
+}
+
+# Registra (ou atualiza) a tarefa. Nao para o -Watch em execucao: Register -Force so troca a definicao.
+function Install-TarefaGuardiao {
+    $def = New-TarefaGuardiaoDefinicao
+    if ($DryRun) {
+        Write-Host "[DryRun] registraria $script:TarefaNome : $($def.Actions[0].Execute) $($def.Actions[0].Arguments)"
+        Write-Host "[DryRun] gatilhos: logon + horario, repeticao $($def.Triggers[1].Repetition.Interval) sem fim; IgnoreNew; sem limite de execucao"
+        return
+    }
+    Register-ScheduledTask -TaskName $script:TarefaNome -InputObject $def -Force | Out-Null
+    Write-Host "Tarefa $script:TarefaNome registrada: logon + a cada $script:TarefaRepeticaoMinutos min (IgnoreNew; o -Watch atual segue rodando)."
 }
 
 function Invoke-CicloStart {
@@ -582,19 +740,37 @@ function Invoke-CicloPasso {
     return $d.acao
 }
 
+# guardiao.log: inicio, acoes Subir/Parar, excecao (mensagem + linha), fim com motivo.
+# Sem 'fim' depois de um 'inicio' = processo morto de fora (taskkill /F, Stop-Process) ou sinal
+# do console (linha 'sinal CTRL_*' quando o tratador chegou a rodar).
 function Invoke-CicloWatch {
-    $mutex = New-Object Threading.Mutex($false, 'Local\OrquestragemCiclo')
+    $mutex = New-Object Threading.Mutex($false, $script:MutexNome)
     if (-not $mutex.WaitOne(0)) { Write-Host 'Outro -Watch ja esta rodando.'; return }
+    $motivo = $null
     try {
+        if (-not $DryRun) { Register-GuardiaoSinais }
+        Write-GuardiaoLog 'inicio' "$(Get-GuardiaoOrigem) intervalo=${IntervaloSegundos}s debounce=${DebounceSegundos}s maxIteracoes=$MaxIteracoes"
         $estado = @{ fechadoDesde = $null; avisou = $false; jogo = $false }
         $i = 0
         while ($true) {
-            Invoke-CicloPasso -Estado $estado -Agora (Get-Date) | Out-Null
+            $acao = @(Invoke-CicloPasso -Estado $estado -Agora (Get-Date))[-1]
+            if (@('Subir', 'Parar') -contains $acao) { Write-GuardiaoLog 'acao' $acao }
             $i++
-            if ($MaxIteracoes -gt 0 -and $i -ge $MaxIteracoes) { break }
+            if ($MaxIteracoes -gt 0 -and $i -ge $MaxIteracoes) { $motivo = "normal (MaxIteracoes=$MaxIteracoes)"; break }
             Start-Sleep -Seconds $IntervaloSegundos
         }
-    } finally { $mutex.ReleaseMutex() }
+    } catch {
+        $motivo = 'excecao'
+        $inv = $_.InvocationInfo
+        $onde = if ($inv) { "$(if ($inv.ScriptName) { Split-Path -Leaf $inv.ScriptName } else { '?' }):$($inv.ScriptLineNumber): $(([string]$inv.Line).Trim())" } else { '?' }
+        Write-GuardiaoLog 'excecao' "$($_.Exception.GetType().Name): $($_.Exception.Message) | linha $onde"
+        throw
+    } finally {
+        # Sem motivo aqui = o pipeline foi parado (Ctrl+C tratado pelo PowerShell, Stop do host).
+        if (-not $motivo) { $motivo = 'interrompido (pipeline parado: Ctrl+C ou parada do host)' }
+        Write-GuardiaoLog 'fim' $motivo
+        $mutex.ReleaseMutex()
+    }
 }
 
 if ($Start) { Invoke-CicloStart }
@@ -603,3 +779,4 @@ elseif ($Watch) { Invoke-CicloWatch }
 elseif ($ModoJogo) { Invoke-ModoJogo }
 elseif ($SairModoJogo) { Invoke-SairModoJogo }
 elseif ($InstalarAtalhos) { Install-Atalhos | ForEach-Object { Write-Host "Atalho: $_" } }
+elseif ($InstalarTarefa) { Install-TarefaGuardiao }

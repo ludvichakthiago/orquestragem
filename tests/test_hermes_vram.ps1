@@ -174,8 +174,13 @@ function Get-HermesFactoryState { $script:mockFactory }
 function Get-HermesCliCommandLines { $script:mockLines }
 function Get-HermesGpuMemory { $script:mockGpu }
 function Get-HermesModelTags { @(@{name=$manager;size=6550825595}) }
+# A settled memory: one prior empty sample 10 s ago at the current VRAM, no foreign model.
+function New-SettledMemory {
+    $used=if (@($script:mockGpu).Count -eq 2) { [double]$script:mockGpu[0] } else { -1 }
+    @{ForeignAt=$null; ForeignModel=$null; EmptyAt=$now.AddSeconds(-10); EmptyUsedMiB=$used; LoadAt=$null}
+}
 function Assert-Guard($expected,$action,$loaded) {
-    $got=Get-HermesGuardReason -Action $action -Loaded $loaded
+    $got=Get-HermesGuardReason -Action $action -Loaded $loaded -Memory (New-SettledMemory) -Now $now
     if ("$got" -ne "$expected") { throw "Guard: expected '$expected', got '$got'" }
     $script:cases++
 }
@@ -195,6 +200,61 @@ Assert-Guard 'vram' $warmAction @()
 Assert-Guard $null @{model=$gemma;stream=$false;keep_alive='30m'} @($ready)
 $script:mockGpu=$null
 Assert-Guard $null $warmAction @()
+# Replay of the 24/12 oscillation: 27b gestor idle, expires, reloads while /api/ps is empty.
+$big=@{name='qwen3.8:27b';expires_at=$now.AddMinutes(5).ToString('o')}
+$mem=@{ForeignAt=$null; ForeignModel=$null; EmptyAt=$null; EmptyUsedMiB=-1; LoadAt=$null}
+function Step-Guard($expected,$loaded,$gpu,$at,$action=$warmAction) {
+    $script:mockGpu=$gpu
+    Update-HermesGuardMemory -Memory $mem -Loaded $loaded -Now $at
+    $got=Get-HermesGuardReason -Action $action -Loaded $loaded -Memory $mem -Now $at
+    if ("$got" -ne "$expected") { throw "Replay at +$(($at-$now).TotalSeconds)s: expected '$expected', got '$got'" }
+    $script:cases++
+}
+$script:mockFactory=$idle; $script:mockLines=@()
+Update-HermesGuardMemory -Memory $mem -Loaded @($big) -Now $now
+if ($mem.ForeignModel -ne 'qwen3.8:27b' -or $mem.ForeignAt -ne $now) { throw 'Foreign model must be remembered' }
+$script:cases++
+# (a) 27b expired 5 min ago: /api/ps empty, VRAM free, still no warm.
+Step-Guard 'recent' @() @(1500,24576) $now.AddMinutes(5)
+Step-Guard 'recent' @() @(1500,24576) $now.AddMinutes(9.9)
+# Unloads are never held by the memory.
+Step-Guard $null @() @(1500,24576) $now.AddMinutes(5) $unloadAction
+# After the hold: first empty sample settles, the next one without growth warms.
+Step-Guard 'settle' @() @(1500,24576) $now.AddMinutes(11)
+Step-Guard $null @() @(1500,24576) $now.AddMinutes(11).AddSeconds(10)
+# (b) A load elsewhere: VRAM grows with /api/ps empty, then plateaus; held 120 s, never extended.
+$t=$now.AddMinutes(20)
+Step-Guard 'settle' @() @(1500,24576) $t
+Step-Guard 'loading' @() @(4500,24576) $t.AddSeconds(10)
+Step-Guard 'loading' @() @(4600,24576) $t.AddSeconds(70)
+Step-Guard $null @() @(4600,24576) $t.AddSeconds(130)
+# A stale sample (monitor paused) must settle again, not compare across a gap.
+Step-Guard 'settle' @() @(4600,24576) $t.AddSeconds(240)
+# A non-empty /api/ps drops the sample; managed models do not refresh the foreign memory.
+Update-HermesGuardMemory -Memory $mem -Loaded @($ready) -Now $t.AddSeconds(250)
+if ($mem.EmptyAt -or $mem.ForeignAt -ne $now) { throw 'Managed model must clear sample and keep ForeignAt' }
+$script:cases++
+# nvidia-smi missing: no sample, no settle block (only recent still applies).
+$mem.ForeignAt=$null
+Step-Guard $null @() $null $t.AddSeconds(260)
+# (c) baton and attempt still win over the memory.
+$mem.ForeignAt=$t.AddSeconds(260)
+$script:mockFactory=$baton
+Step-Guard 'baton' @() @(1500,24576) $t.AddSeconds(270)
+$script:mockFactory=$liveOnly
+Step-Guard 'attempt' @() @(1500,24576) $t.AddSeconds(280)
+# (d) a Hermes CLI on the 27b blocks even with no memory at all.
+$script:mockFactory=$idle; $script:mockLines=@('C:\x\hermes.exe chat -m qwen3.8:27b')
+$mem.ForeignAt=$null
+Step-Guard 'cli' @() @(1500,24576) $t.AddSeconds(290)
+$script:mockLines=@()
+# Pure decision: recent also holds a second warm target while the manager is resident.
+Assert-Block 'recent' @{Action=@{model=$gemma;stream=$false;keep_alive='30m'};Factory=$idle;Loaded=@($ready);Memory=@{ForeignAt=$now.AddMinutes(-3)};Now=$now}
+Assert-Block $null @{Action=$warmAction;Factory=$idle;Loaded=@();UsedMiB=1500;TotalMiB=24576;NeedBytes=$need;Memory=@{ForeignAt=$now.AddMinutes(-11);EmptyAt=$now.AddSeconds(-10);EmptyUsedMiB=1500};Now=$now}
+Assert-Block 'loading' @{Action=$warmAction;Factory=$idle;Loaded=@();UsedMiB=2100;TotalMiB=24576;NeedBytes=$need;Memory=@{EmptyAt=$now.AddSeconds(-10);EmptyUsedMiB=1500};Now=$now}
+Assert-Block $null @{Action=$warmAction;Factory=$idle;Loaded=@();UsedMiB=1900;TotalMiB=24576;NeedBytes=$need;Memory=@{EmptyAt=$now.AddSeconds(-10);EmptyUsedMiB=1500};Now=$now}
+Assert-Block 'vram' @{Action=$warmAction;Factory=$idle;Loaded=@();UsedMiB=18000;TotalMiB=24576;NeedBytes=$need;Memory=@{};Now=$now}
+$script:mockGpu=@(10500,24576)
 function Get-HermesFactoryState { throw 'db locked' }
 function Get-HermesCliCommandLines { throw 'CIM unavailable' }
 function Get-HermesGpuMemory { throw 'nvidia-smi missing' }
@@ -208,6 +268,11 @@ $guardAt=$source.IndexOf('Get-HermesGuardReason -Action $action -Loaded $loaded'
 $cleanupAt=$source.IndexOf('Stop-LocalOllama }', $actionAt)
 $loadAt=$source.IndexOf('$wslArgs=Get-HermesWslLoadArgs -Action $action')
 if ($actionAt -lt 0 -or $guardAt -lt $actionAt -or $cleanupAt -lt $guardAt -or $loadAt -lt $guardAt) { throw 'Guard must run before warm, unload and cleanup' }
+$script:cases++
+# The memory sees every poll's /api/ps, before the action is chosen.
+$psAt=$source.IndexOf('$loaded=@(Get-LoadedModels)')
+$memAt=$source.IndexOf('Update-HermesGuardMemory -Memory $script:HermesGuardMemory -Loaded $loaded')
+if ($psAt -lt 0 -or $memAt -lt $psAt -or $memAt -gt $actionAt) { throw 'Memory must be updated every poll before the action' }
 $script:cases++
 function Get-ScheduledTask { [pscustomobject]@{ State='Disabled' } }
 function Start-ScheduledTask { throw 'must not start a disabled task' }

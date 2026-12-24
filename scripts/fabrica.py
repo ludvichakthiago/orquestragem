@@ -6,7 +6,10 @@ argumento, e nunca sao impressos.
 
 Fluxo do gestor: create -> plan -> admit -> dispatch. O dispatch roteia pelo papel, abre o Attempt e
 o worktree e entrega ao executor (local: Ollama + diff + commit + confirm/report/snapshot/check;
-externo: brief + outbox, o executor faz report/snapshot/check). Depois: review (outro agente) ->
+externo: brief + outbox, o executor faz report/snapshot/check; --executor claude: claude -p headless no
+worktree e o motor commita e faz report/snapshot/check). O dispatch volta em ate --wait s (padrao 240) com
+decision=running e o motor segue sozinho; status --task ID diz fase, entrega, gate e tentativas usadas/max.
+Depois: review (outro agente) ->
 gate-apply. Os comandos open/worktree/confirm/... continuam para o executor externo e para depuracao.
 Use --help em cada comando.
 """
@@ -52,6 +55,36 @@ def csv_list(value):
     return [item.strip() for item in (value or '').split(',') if item.strip()]
 
 
+DEPENDENCY_CONDITIONS = ('completed', 'approved')  # mesmo conjunto do contrato Task
+
+
+def dependency(raw):
+    """--depends-on ID[:condition] -> {task_id, condition}; condition padrao completed. O motor confere
+    se o id existe no projeto e se nao fecha ciclo."""
+    ident, _, condition = raw.strip().partition(':')
+    ident, condition = ident.strip(), condition.strip() or 'completed'
+    if not ident or condition not in DEPENDENCY_CONDITIONS:
+        raise SystemExit('--depends-on deve ser TASK_ID[:completed|approved]: ' + raw)
+    return {'task_id': ident, 'condition': condition}
+
+
+DISPATCH_WAIT = 240  # padrao: bem abaixo dos 600 s em que a ferramenta de terminal do Hermes desiste
+DISPATCH_WAIT_MAX = 540  # o motor tambem corta em 540
+
+
+def dispatch_wait(args):
+    """Segundos que o dispatch espera antes de devolver 'running'; None = bloqueante (--block, depuracao)."""
+    if getattr(args, 'block', False):
+        return None
+    if getattr(args, 'detach', False):
+        return 0
+    wait = getattr(args, 'wait', None)
+    wait = DISPATCH_WAIT if wait is None else wait
+    if not 0 <= wait <= DISPATCH_WAIT_MAX:
+        raise SystemExit('--wait deve ficar entre 0 e %d segundos' % DISPATCH_WAIT_MAX)
+    return wait
+
+
 def build(args):
     """Translate CLI arguments to one panel action. Pure, so it is testable without a server."""
     base = {'project': args.project}
@@ -78,9 +111,12 @@ def build(args):
                 raise SystemExit('--artifact deve ser ID|descricao|arquivo1,arquivo2 (3 campos): ' + raw)
             criteria.append({'id': parts[0].strip(), 'description': parts[1].strip(),
                              'required_evidence_kinds': ['artifact'], 'paths': csv_list(parts[2])})
-        return dict(base, action='task_create', kind=args.kind, role=args.role, requirements=requirements,
+        body = dict(base, action='task_create', kind=args.kind, role=args.role, requirements=requirements,
                     acceptance_criteria=criteria, max_attempts=args.max_attempts,
                     request_id=args.request or str(uuid.uuid4()))
+        if args.depends_on:
+            body['dependencies'] = [dependency(raw) for raw in args.depends_on]
+        return body
     if cmd == 'route':
         requirements = {'complexity': args.complexity, 'mechanical': args.mechanical}
         body = dict(base, action='route', task_kind=args.kind, requirements=requirements)
@@ -141,9 +177,16 @@ def build(args):
             body['model'] = args.model
         if args.require_path:
             body['require_paths'] = args.require_path
+        if args.executor:
+            body['executor'] = args.executor
         if args.token_file:  # executor externo autenticado; obrigatorio em tarefa security
             body['token'] = read_text(args.token_file).strip()
+        wait = dispatch_wait(args)
+        if wait is not None:  # o motor segue sozinho; o JSON volta em no maximo 'wait' segundos
+            body['wait'] = wait
         return body
+    if cmd == 'status':
+        return dict(base, action='dispatch_status', task_id=args.task)
     if cmd == 'handoff':
         prompt = read_text(args.prompt_file) if args.prompt_file else args.prompt
         chain = [dict(zip(('agent', 'model'), item.split(':', 1))) for item in args.chain]
@@ -174,6 +217,9 @@ def parser():
     n.add_argument('--artifact', action='append', metavar='ID|DESCRICAO|ARQUIVOS',
                    help='criterio artifact: arquivos que o commit entregue precisa conter; arquivo de teste e '
                         'rodado sozinho (falha se faltar ou se 0 testes rodarem). Repita.')
+    n.add_argument('--depends-on', action='append', metavar='TASK_ID[:CONDICAO]',
+                   help='so admite esta tarefa depois que TASK_ID (do mesmo projeto) passar no gate; condicao '
+                        'completed (padrao) ou approved (concluida e com entrega aprovada). Repita.')
     n.add_argument('--max-attempts', type=int, default=2)
     n.add_argument('--request', help='id da requisicao; repetir com o mesmo id nao duplica a tarefa')
     rt = sub.add_parser('route', help='qual modelo/agente executa o papel (somente consulta)')
@@ -229,10 +275,24 @@ def parser():
                    help='arquivo do repositorio enviado ao executor local (repita, ate 8)')
     d.add_argument('--model', help='modelo do executor externo (ex.: claude-opus-5-5) ou, com --mechanical, '
                    'o coder local da allowlist (qwen2.5-coder:14b padrao, qwen3:30b-a3b)')
+    d.add_argument('--executor', choices=['brief', 'claude'],
+                   help='rota externa: brief (padrao, so escreve o brief e o outbox) ou claude (roda claude -p '
+                        'headless na assinatura dentro do worktree; o motor commita e roda o check). '
+                        'claude exige arquivos aprovados: --context, --require-path ou nomeados na tarefa')
     d.add_argument('--token-file', help='token do executor externo registrado (security)')
     d.add_argument('--require-path', action='append', metavar='CAMINHO',
                    help='arquivo que o check exige no commit entregue (alem dos criterios artifact); repita')
-    gr = sub.add_parser('gpu-release', help='gestor descarrega o PROPRIO modelo (keep_alive=0) e solta a GPU')
+    dw = d.add_mutually_exclusive_group()
+    dw.add_argument('--wait', type=int, metavar='SEGUNDOS',
+                    help='espera no maximo SEGUNDOS (padrao %d, max %d) e devolve decision=running com o '
+                         'status; o motor segue sozinho' % (DISPATCH_WAIT, DISPATCH_WAIT_MAX))
+    dw.add_argument('--detach', action='store_true', help='volta na hora (igual a --wait 0)')
+    dw.add_argument('--block', action='store_true',
+                    help='depuracao: espera o fim (pode passar de 600 s); o gestor nunca usa')
+    st = sub.add_parser('status', help='estado do dispatch e da tarefa: rodando (fase, desde), entregue, '
+                                       'gate, espera e tentativas usadas/max do motor')
+    st.add_argument('--task', required=True, help='task_id completo ou prefixo unico de 8+ caracteres')
+    gr =sub.add_parser('gpu-release', help='gestor descarrega o PROPRIO modelo (keep_alive=0) e solta a GPU')
     gr.add_argument('--model', required=True, help='somente o modelo do gestor (qwen3.8:27b)')
     h = sub.add_parser('handoff', help='troca o executor se houver sinal de cota ou lease expirada')
     h.add_argument('--task', required=True); h.add_argument('--request')
@@ -250,11 +310,16 @@ def main(argv=None):
     except (OSError, ValueError, KeyError) as exc:
         print(json.dumps({'error': 'argumento invalido: %s' % exc.__class__.__name__}))
         return 1
-    # dispatch espera o modelo local (ate 600 s) e o check do dono; os outros comandos sao curtos
-    result = call(body, timeout=2400) if args.cmd == 'dispatch' else call(body)
+    # dispatch com 'wait' volta em no maximo wait s (o motor segue sozinho); --block espera o fim
+    if args.cmd == 'dispatch':
+        result = call(body, timeout=2400 if 'wait' not in body else body['wait'] + 60)
+    else:
+        result = call(body)
     print(json.dumps(result, ensure_ascii=False))
     return 1 if isinstance(result, dict) and 'error' in result else 0
 
 
 if __name__ == '__main__':
+    # -I ignora PYTHONIOENCODING: sem isto o JSON (com o resumo do claude) sairia em cp1252 no Windows
+    sys.stdout.reconfigure(encoding='utf-8')
     sys.exit(main())

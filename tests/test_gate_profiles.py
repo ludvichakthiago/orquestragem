@@ -26,7 +26,8 @@ class ProfileFileTests(unittest.TestCase):
 
     def test_valid_load_and_get(self):
         self.put(doc({'argv': [PY, '-m', 'unittest'], 'kind': 'build', 'timeout': 5}))
-        self.assertEqual(gp.get('p', 't', self.path), {'argv': [PY, '-m', 'unittest'], 'kind': 'build', 'timeout': 5})
+        self.assertEqual(gp.get('p', 't', self.path), {'argv': [PY, '-m', 'unittest'], 'kind': 'build', 'timeout': 5,
+                                                       'jobs': 1})
         self.put(doc({'argv': ['node', 'x.js'], 'kind': 'test'}))
         self.assertEqual(gp.get('p', 't', self.path)['timeout'], 300)
 

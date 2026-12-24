@@ -46,7 +46,7 @@ import regression
 import dispatcher  # roadmap 1: o motor despacha tarefas admitidas (dashboard/dispatcher.py)
 from contracts import ContractError
 
-ENGINE_OPS = ('capacity_check','rule_regression','incident_report','incident_list','rollback','rule_propose','rule_approve','rule_export','route','metrics_record','metrics_summary','budget_grant','budget_status','budget_call','context_save','context_briefing','integrate','package_build','package_approve','task_create','attempt_report','gate_snapshot','gate_check','gate_review','gate_evaluate','gate_apply','attempt_open','attempt_confirm','attempt_replace','worktree_create',
+ENGINE_OPS = ('capacity_check','rule_regression','incident_report','incident_list','rollback','rule_propose','rule_approve','rule_export','route','metrics_record','metrics_summary','budget_grant','budget_status','budget_call','context_save','context_briefing','integrate','package_build','package_approve','task_create','attempt_report','gate_snapshot','gate_check','gate_review','gate_evaluate','gate_apply','attempt_open','attempt_confirm','attempt_replace','worktree_create','worktree_base',
               'resource_reserve','resource_release','resource_charge','resource_usage','handoff_check')
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -569,6 +569,144 @@ def artifact_criteria(folder,raw,criteria,requirements):
     return out+[auto],[auto]
 
 
+DEPENDENCY_LIMIT=16
+DEPENDENCY_CONDITIONS=('completed','approved')
+
+
+def task_dependencies(raw):
+    """Formato do task_create: lista de {task_id, condition} (o mesmo do contrato Task). condition
+    'completed' (padrao) = a dependencia concluida pelo gate; 'approved' = concluida E com a entrega
+    aprovada. Ausente = sem dependencias. So o formato; ids, projeto e ciclo vem em dependency_check."""
+    if raw is None:
+        return []
+    if not isinstance(raw,list) or len(raw)>DEPENDENCY_LIMIT:
+        raise ValueError('Campo inválido: dependencies (lista de ate %d itens {task_id, condition})'%DEPENDENCY_LIMIT)
+    out,seen=[],set()
+    for item in raw:
+        if not isinstance(item,dict) or not set(item)<={'task_id','condition'}:
+            raise ValueError('Campo inválido: dependencies (cada item e {task_id, condition})')
+        ident,condition=item.get('task_id'),item.get('condition','completed')
+        try:
+            canonical=isinstance(ident,str) and str(uuid.UUID(ident))==ident
+        except ValueError:
+            canonical=False
+        if not canonical:
+            raise ValueError('Campo inválido: dependencies.task_id (use o task_id completo devolvido pelo create)')
+        if condition not in DEPENDENCY_CONDITIONS:
+            raise ValueError('Campo inválido: dependencies.condition (use completed ou approved)')
+        if ident in seen:
+            raise ValueError('Campo inválido: dependencies (dependencia repetida: %s)'%ident)
+        seen.add(ident)
+        out.append({'task_id':ident,'condition':condition})
+    return out
+
+
+def dependency_check(catalog,project_id,tid,deps):
+    """Cada dependencia e uma Task existente deste projeto, nao e a propria tarefa, nao esta cancelada
+    ou falha (a dependente esperaria para sempre) e nao fecha ciclo no grafo do projeto."""
+    tasks={i:e['data'] for i,e in catalog.items() if e['kind']=='Task' and e['data'].get('project_id')==project_id}
+    for d in deps:
+        ident=d['task_id']
+        if ident==tid:
+            raise ValueError('Campo inválido: dependencies (a tarefa nao pode depender de si mesma)')
+        if ident not in tasks:
+            raise ValueError('Campo inválido: dependencies (tarefa %s nao existe neste projeto)'%ident)
+        target=tasks[ident]
+        if target['state'] in ('cancelled','failed'):
+            raise ValueError('Campo inválido: dependencies (tarefa %s esta %s e nunca libera a dependente)'
+                             %(ident,target['state']))
+        if d['condition']=='approved' and target.get('delivery_decision')=='not_applicable':
+            raise ValueError('Campo inválido: dependencies (tarefa %s e analysis, sem entrega a aprovar; use completed)'
+                             %ident)
+    # ciclo: alguma dependencia alcanca a nova tarefa pelas dependencias ja gravadas
+    stack,seen=[d['task_id'] for d in deps],set()
+    while stack:
+        ident=stack.pop()
+        if ident==tid:
+            raise ValueError('Campo inválido: dependencies (ciclo de dependencias)')
+        if ident in seen or ident not in tasks:
+            continue
+        seen.add(ident)
+        stack.extend(d.get('task_id') for d in tasks[ident].get('dependencies') or () if isinstance(d,dict))
+
+
+# Checks de suite: uma trava por Attempt (um segundo check do mesmo Attempt nao roda outra suite) e um
+# semaforo global (no maximo uma suite por vez no painel). Quem pede com queue=True (o check do proprio
+# dispatch) espera a vaga ate CHECK_QUEUE_WAIT s; o check avulso do CLI recusa na hora, com mensagem.
+CHECK_SLOTS=1
+CHECK_QUEUE_WAIT=1800
+CHECK_SLOT=threading.BoundedSemaphore(CHECK_SLOTS)
+CHECKS_GUARD=threading.Lock()
+CHECKS={}  # attempt_id -> {'since','profile','state','number','task_id'}
+
+
+def _utc():
+    return datetime.now(timezone.utc).isoformat().replace('+00:00','Z')
+
+
+def _check_hint(info):
+    return 'python -I -B scripts/fabrica.py status --task %s'%info['task_id']
+
+
+def check_claim(attempt,profile,queue):
+    """Reserva a trava do Attempt e a vaga global. None = pode rodar; senao o dict que o chamador devolve
+    (nenhuma suite iniciada). Nunca lanca: o gestor recebe um JSON legivel, nao um erro para repetir."""
+    aid=attempt['id']
+    with CHECKS_GUARD:
+        mine=CHECKS.get(aid)
+        if mine:
+            return {'decision':'check_in_progress','attempt_id':aid,'since':mine['since'],
+                    'profile':mine['profile'],'state':mine['state'],'suite_started':False,
+                    'message':('check do attempt %d ja em andamento desde %s (perfil %s, %s); nenhuma outra '
+                               'suite foi iniciada. Nao relance check nem unittest: consulte %s'
+                               %(mine['number'],mine['since'],mine['profile'],mine['state'],_check_hint(mine)))}
+        CHECKS[aid]={'since':_utc(),'profile':profile,'state':'waiting_slot','number':attempt['number'],
+                     'task_id':attempt['task_id']}
+    if CHECK_SLOT.acquire(timeout=CHECK_QUEUE_WAIT if queue else 0):
+        with CHECKS_GUARD:
+            CHECKS[aid]['state']='running'
+        return None
+    with CHECKS_GUARD:
+        CHECKS.pop(aid,None)
+        other=next((dict(v,attempt_id=k) for k,v in CHECKS.items() if v['state']=='running'),None)
+    who=('attempt %d da tarefa %s, desde %s'%(other['number'],other['task_id'][:8],other['since'])
+         if other else 'outro check')
+    return {'decision':'check_busy','attempt_id':aid,'suite_started':False,'running':other and {
+                'attempt_id':other['attempt_id'],'task_id':other['task_id'],'since':other['since']},
+            'message':('outra suite do motor em andamento (%s); o motor roda no maximo %d suite por vez e '
+                       'nao iniciou esta. Nao relance check nem unittest: o check do dispatch roda sozinho; '
+                       'consulte status --task'%(who,CHECK_SLOTS))}
+
+
+def check_release(attempt_id):
+    with CHECKS_GUARD:
+        info=CHECKS.pop(attempt_id,None)
+    if info and info['state']=='running':
+        CHECK_SLOT.release()
+
+
+def checks_running():
+    with CHECKS_GUARD:
+        return {k:dict(v) for k,v in CHECKS.items()}
+
+
+def run_check(store,folder,attempt,req,path,criteria,wanted,owners):
+    if not wanted:
+        return gate_profiles.run_profile(store,attempt['id'],folder.name,req.get('profile'),path,criteria)
+    # criterio 'artifact' / --require-path: os arquivos no commit entregue e o teste novo rodado sozinho.
+    # Fail-fast: roda ANTES da suite (<1 s contra minutos); reprovado, a suite nao roda, o criterio de
+    # teste fica sem Evidence nova e o gate reprova pela Evidence 'artifact' (repair, nunca accept).
+    art=gate_profiles.run_artifacts(store,attempt['id'],folder.name,req.get('profile'),path,owners,wanted)
+    artifact={'id':art['id'],'result':art['result'],'paths':wanted,'criterion_ids':art['criterion_ids']}
+    if art['result']!='pass':
+        return {'id':art['id'],'result':'skipped','overall':'fail','artifact':artifact,
+                'skipped':'suite nao rodou: o check de artefato reprovou'}
+    result=gate_profiles.run_profile(store,attempt['id'],folder.name,req.get('profile'),path,criteria)
+    result=dict(result,artifact=artifact)
+    result['overall']='pass' if result['result']=='pass' else 'fail'
+    return result
+
+
 def engine(folder,op,req):
     """Thin, validated bridge to the durable engine. Dispatching to a provider stays with the caller."""
     store=contract_runtime.store(BOOK)
@@ -740,8 +878,9 @@ def engine(folder,op,req):
         if request is not None and not (isinstance(request,str) and 1<=len(request)<=100):
             raise ValueError('Campo inválido: request_id')
         tid=str(uuid.uuid5(uuid.UUID(project_id),'task:'+request)) if request else str(uuid.uuid4())
+        deps=task_dependencies(req.get('dependencies'))
         value=dict(contract_runtime.envelope(project_id,tid),revision=1,kind=kind,
-            requirements=items('requirements',('id','text')),acceptance_criteria=criteria,dependencies=[],
+            requirements=items('requirements',('id','text')),acceptance_criteria=criteria,dependencies=deps,
             state='draft',delivery_decision='not_applicable' if kind=='analysis' else 'pending',
             policy_ref='fabrica-engine-v1',retry_budget={'max_attempts':budget,'used_attempts':0},role=role)
         with store.transaction() as conn:
@@ -749,15 +888,16 @@ def engine(folder,op,req):
             if known:
                 # replay: o criterio 'artifact' derivado depende do repositorio (o arquivo pode ja existir)
                 plain=[c for c in value['acceptance_criteria'] if c not in auto_artifact]
-                same=(all(known['data'].get(k)==value[k] for k in ('kind','requirements','retry_budget'))
+                same=(all(known['data'].get(k)==value[k] for k in ('kind','requirements','retry_budget','dependencies'))
                       and known['data'].get('acceptance_criteria') in (value['acceptance_criteria'],plain)
                       and roles.role_of(known['data'])==role)
                 if not same:
                     raise ValueError('request_id ja usado por outra tarefa')
                 return {'task_id':tid,'revision':known['data']['revision'],'role':role,'replay':True}
+            dependency_check(store.catalog(conn),project_id,tid,deps)
             store.insert('Task',value,conn=conn)
             store.transition('Task',tid,'ready',expected_revision=1,conn=conn)
-            out={'task_id':tid,'revision':store.get(tid,conn=conn)['revision'],'role':role}
+            out={'task_id':tid,'revision':store.get(tid,conn=conn)['revision'],'role':role,'dependencies':deps}
             if auto_artifact:
                 out['auto_artifact']=auto_artifact
             out['artifacts']=dispatcher.task_artifacts(value)
@@ -791,15 +931,13 @@ def engine(folder,op,req):
                                                          if 'test' in c['required_evidence_kinds']]
         if extra and not owners:
             raise ValueError('--require-path exige um criterio artifact ou de teste na tarefa')
-        result=gate_profiles.run_profile(store,attempt['id'],folder.name,req.get('profile'),path,criteria)
-        if not wanted:
-            return result
-        # criterio 'artifact' / --require-path: os arquivos no commit entregue e o teste novo rodado sozinho
-        art=gate_profiles.run_artifacts(store,attempt['id'],folder.name,req.get('profile'),path,owners,wanted)
-        result=dict(result,artifact={'id':art['id'],'result':art['result'],'paths':wanted,
-            'criterion_ids':art['criterion_ids']})
-        result['overall']='pass' if result['result']=='pass' and art['result']=='pass' else 'fail'
-        return result
+        busy=check_claim(attempt,req.get('profile'),req.get('queue') is True)
+        if busy:
+            return busy
+        try:
+            return run_check(store,folder,attempt,req,path,criteria,wanted,owners)
+        finally:
+            check_release(attempt['id'])
     if op=='gate_evaluate':
         return quality_gate.evaluate(store,project_id,req.get('task_id'))
     if op=='gate_apply':
@@ -867,11 +1005,37 @@ def engine(folder,op,req):
     entry=store.catalog().get(req.get('task_id') if isinstance(req.get('task_id'),str) else '',{})
     if entry.get('kind')!='Task' or entry['data']['project_id']!=project_id:
         raise ValueError('Tarefa não pertence a este projeto.')
+    def attempt_base(task):
+        """Base do Attempt: HEAD do dono ou, com dependencias entregues, o commit delas (ou a integracao)."""
+        deps=dispatcher.dependency_deliveries(store,task)
+        if not deps:
+            return {'base_commit':None,'ref':None,'dependencies':[]}
+        made=worktrees.dependency_base(folder,[d['commit'] for d in deps],label=task['id'][:8])
+        return dict(made,dependencies=deps)
+    task=entry['data']
+    if op=='worktree_base':  # o dispatcher confere antes do open: conflito nao gasta tentativa
+        try:
+            return attempt_base(task)
+        except worktrees.DependencyConflict as exc:
+            return {'conflict':True,'paths':exc.paths,'commit':exc.commit,
+                    'dependencies':dispatcher.dependency_deliveries(store,task)}
     base=STATE/'orquestragem/worktrees'
-    made=worktrees.create(folder,base,req.get('task_id'),req.get('number'))
+    if not isinstance(req.get('number'),int) or isinstance(req.get('number'),bool):
+        raise ValueError('Campo inválido: number')
     meta=base/req['task_id']/('a%d.json'%req['number'])
+    if meta.exists():  # replay: a base gravada vale, mesmo que o HEAD do dono tenha andado
+        known=json.loads(meta.read_text(encoding='utf8'))
+        chosen={'base_commit':known['base_commit'],'ref':known.get('base_ref'),
+                'dependencies':known.get('dependencies') or []}
+    else:
+        chosen=attempt_base(task)  # conflito: ContractError com os arquivos, nada e criado
+    made=worktrees.create(folder,base,req.get('task_id'),req.get('number'),
+                          base_ref=chosen['base_commit'] or 'HEAD')
     if not meta.exists():  # remembers the base so the deliverable diff is reproducible
-        meta.write_text(json.dumps({'base_commit':made['base_commit'],'branch':made['branch']}),encoding='utf8')
+        meta.write_text(json.dumps({'base_commit':made['base_commit'],'branch':made['branch'],
+                                    'base_ref':chosen['ref'],'dependencies':chosen['dependencies']}),encoding='utf8')
+    if chosen['dependencies']:
+        made=dict(made,base_ref=chosen['ref'],dependencies=chosen['dependencies'])
     return made
 
 

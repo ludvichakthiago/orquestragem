@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import uuid
@@ -138,11 +139,106 @@ class OwnerRunnerTests(unittest.TestCase):
         self.assertEqual((prof['result'], prof['exit_code']), ('pass', 0), self.text(prof))
         self.assertEqual(prof['command'], UNITTEST)  # a Evidence guarda o argv do perfil do dono
 
+    def test_output_is_utf8_even_under_isolated_mode(self):
+        # -I ignora PYTHONIOENCODING: antes o pipe saia em cp1252 e um print com '✓' virava erro do teste
+        self.deliver({'tests/test_acento.py': ('import unittest\n\n\nclass T(unittest.TestCase):\n'
+                                               '    def test_a(self):\n        print("saída ✓")\n'
+                                               '        self.assertEqual("ação", "acao")\n')})
+        art = self.artifact('tests/test_acento.py')
+        self.assertEqual(art['result'], 'fail')
+        text = self.text(art)
+        self.assertIn('failures=1 errors=0', text)
+        self.assertIn('saída ✓', text)
+        self.assertIn("'ação' != 'acao'", text)
+
     def test_failing_test_fails(self):
         self.deliver({'tests/test_ruim.py': GOOD.replace('assertEqual(2, 2)', 'assertEqual(2, 3)')})
         prof = self.profile()
         self.assertEqual(prof['result'], 'fail')
         self.assertIn('failures=1', self.text(prof))
+
+    # --jobs: lotes em processos filhos, cada um com nonce proprio; o pai soma
+    def parallel(self, jobs=3):
+        return gc.run_check(self.store, self.attempt, UNITTEST, self.repo, kind='test', criterion_ids=['c1'],
+                            jobs=jobs)
+
+    def test_parallel_jobs_sum_the_counts_of_every_batch(self):
+        many = ''.join('    def test_%02d(self):\n        self.assertTrue(1)\n\n' % i for i in range(19))
+        self.deliver({'tests/test_bom.py': GOOD, 'tests/test_muitos.py':
+                      'import unittest\n\n\nclass M(unittest.TestCase):\n' + many,
+                      'tests/test_pulo.py': ('import unittest\n\n\n@unittest.skip("x")\nclass S(unittest.TestCase):\n'
+                                             '    def test_s(self):\n        pass\n')})
+        prof = self.parallel()
+        self.assertEqual((prof['result'], prof['exit_code']), ('pass', 0), self.text(prof))
+        self.assertIn('[runner do dono] OK: ran=22 failures=0 errors=0 skipped=1', self.text(prof))
+        self.assertIn('lotes em 3 processos', self.text(prof))  # 19 testes de uma classe viram 3 lotes + 2
+        self.assertEqual(prof['command'], UNITTEST)
+
+    def test_parallel_failure_and_import_error_are_counted(self):
+        self.deliver({'tests/test_bom.py': GOOD, 'tests/test_ruim.py': GOOD.replace('assertEqual(2, 2)',
+                                                                                    'assertEqual(2, 3)')})
+        prof = self.parallel()
+        self.assertEqual(prof['result'], 'fail')
+        self.assertIn('ran=4 failures=1 errors=0', self.text(prof))
+        self.deliver({'tests/test_quebra.py': 'import modulo_que_nao_existe\n'})
+        prof = self.parallel()  # falha de importacao: o pai roda tudo num processo so, como o serial
+        self.assertEqual(prof['result'], 'fail')
+        self.assertIn('errors=1', self.text(prof))
+        self.assertNotIn('lotes em', self.text(prof))
+
+    def test_parallel_child_without_marker_fails_the_round(self):
+        exit_in_test = ('import os, unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n'
+                        '        os._exit(0)\n')
+        self.deliver({'tests/test_bom.py': GOOD, 'tests/test_sai.py': exit_in_test,
+                      'tests/test_forjado.py': 'import unittest\n\n\nclass F(unittest.TestCase):\n'
+                                               '    def test_f(self):\n        pass\n'})
+        prof = self.parallel()
+        self.assertEqual((prof['result'], prof['exit_code']), ('fail', 1), self.text(prof))
+        self.assertIn('lote(s) sem marcador valido, primeiro: test_sai.T.test_x', self.text(prof))
+        self.assertIn('errors=1', self.text(prof))
+
+    def test_parallel_deadline_kills_the_slow_batch(self):
+        slow = ('import time, unittest\n\n\nclass L(unittest.TestCase):\n    def test_l(self):\n'
+                '        time.sleep(60)\n')
+        self.deliver({'tests/test_bom.py': GOOD, 'tests/test_lento.py': slow})
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out = folder / 'r.json'
+        start = time.monotonic()
+        done = subprocess.run([PY, '-I', '-B', str(gc.RUNNER), '--start', 'tests', '--jobs', '2', '--deadline', '3'],
+                              cwd=str(self.repo), capture_output=True, text=True,
+                              env=dict(os.environ, ORQ_DONO_NONCE='n' * 16, ORQ_DONO_OUT=str(out)))
+        self.assertLess(time.monotonic() - start, 40)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn('lote passou do --deadline', done.stderr)
+        data = json.loads(out.read_text())
+        self.assertEqual((data['nonce'], data['ran'], data['errors']), ('n' * 16, 2, 1))
+
+    def test_jobs_argument_and_profile_limits(self):
+        import gate_profiles
+        self.assertEqual(gc._runner_args({'start': 'tests', 'pattern': 'test*.py', 'names': []}, 4)[-2:],
+                         ['--jobs', '4'])
+        self.assertEqual(gc._runner_args({'start': 'tests', 'pattern': 'test*.py', 'names': []}, 4, 300)[-4:],
+                         ['--jobs', '4', '--deadline', '290'])
+        self.assertNotIn('--jobs', gc._runner_args({'start': '.', 'pattern': 'test*.py', 'names': ['a.b']}, 4))
+        self.assertNotIn('--jobs', gc._runner_args({'start': 'tests', 'pattern': 'test*.py', 'names': []}))
+        for bad in (0, 33, True, '4', 2.0):
+            with self.assertRaises(ContractError):
+                self.parallel(bad)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / 'profiles.json'
+        base = {'argv': UNITTEST, 'kind': 'test'}
+        path.write_text(json.dumps({'version': 1, 'projects': {'p': {'t': dict(base, jobs=6), 'u': base}}}))
+        self.assertEqual(gate_profiles.get('p', 't', path)['jobs'], 6)
+        self.assertEqual(gate_profiles.get('p', 'u', path)['jobs'], 1)
+        for bad in (0, 33, '6', True):
+            path.write_text(json.dumps({'version': 1, 'projects': {'p': {'t': dict(base, jobs=bad)}}}))
+            with self.assertRaises(ContractError):
+                gate_profiles.load(path)
+        runner = [PY, '-I', '-B', str(gc.RUNNER), '--jobs', '0']
+        done = subprocess.run(runner, env=dict(os.environ, ORQ_DONO_NONCE='n', ORQ_DONO_OUT=str(folder / 'r.json')),
+                              capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse((folder / 'r.json').exists())
 
     def test_marker_needs_the_nonce_of_the_run(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

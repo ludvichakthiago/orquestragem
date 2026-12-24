@@ -215,6 +215,18 @@ button.node .role{background:#ffffff14;border-color:#ffffff1f;color:#eee}
 .gate-accept{color:var(--good)}.gate-repair,.gate-wait{color:var(--warn)}.gate-escalate{color:var(--bad)}
 .legend{display:flex;gap:6px;flex-wrap:wrap}
 .more{justify-self:center}
+.task-wait{font-size:12px;line-height:1.4;color:var(--warn);overflow-wrap:anywhere}
+.deliv{font-size:11px;padding:1px 7px;border-radius:12px;background:var(--chip);color:var(--muted)}
+.deliv-approved{color:var(--good)}.deliv-pending{color:var(--warn);font-weight:620}.deliv-rejected{color:var(--bad)}
+
+/* Aguardando voce: only shown when an owner decision is available */
+#ownerCard{margin-bottom:18px}
+#ownerCard .card-title{margin-bottom:6px}
+.owner-list{display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr))}
+.owner-row{display:flex;align-items:center;gap:10px;width:100%;min-height:48px;padding:10px 14px;border-radius:18px;text-align:left;font-size:13px;background:var(--chip);border:1px solid var(--chip-line)}
+.owner-txt{flex:1;min-width:0;color:var(--muted);line-height:1.4}
+.owner-row strong{display:block;color:var(--ink);font-weight:600}
+.owner-row code{color:var(--ink)}
 
 /* Machine strip */
 .machine{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:18px;border-radius:24px;padding:16px 6px}
@@ -278,6 +290,9 @@ footer a{padding:4px 6px;border-radius:10px}
 /* Toast */
 #panelNote{position:fixed;bottom:22px;left:50%;transform:translate3d(-50%,0,0);display:flex;align-items:center;gap:14px;padding:9px 9px 9px 20px;border-radius:40px;z-index:30;max-width:92%;width:max-content;font-size:14px;background:#141414ee;color:#f3f3f3;border:1px solid #ffffff22;box-shadow:0 10px 30px #0008;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
 #panelNote .icon{width:17px;height:17px;color:#a8e6b8}
+#panelNote[popover]{top:auto;right:auto;margin:0;overflow:visible}
+@media(min-width:900px){body:has(dialog.drawer[open]) #panelNote{left:calc(50% - 220px);max-width:calc(100vw - 500px)}}
+#panelNote[data-tone=bad]{border-color:#ff8a8a66}#panelNote[data-tone=bad] .icon{color:#ff9a9a}
 #noteUndo{background:#f3f3f3;color:#111;opacity:1;padding:7px 14px;font-weight:620}
 #panelNote:not(:has(#noteUndo:not([hidden]))){padding-right:20px}
 
@@ -396,6 +411,8 @@ footer{flex-wrap:wrap;gap:6px}
 <div class="title"><div><h1 id="heading">Visão geral</h1><div class="sub" role="status"><i class="dot" id="signal"></i><span id="sync">Consultando serviços locais…</span></div></div>
 <div class="account-actions"><button class="pill primary" id="openChat"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>Conversar</button><button class="pill glass" id="authBtn" aria-label="Conta do GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg> <span id="account">GitHub</span></button></div></div>
 <div id="notice" hidden></div>
+<section id="ownerCard" class="card glass aura-host aura" aria-labelledby="ownerTitle" hidden><span class="aura-ring" aria-hidden="true"></span><div class="card-title"><h2 id="ownerTitle"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Aguardando você</h2><span class="chip" id="ownerChip"></span></div>
+<p class="section-note">A fábrica espera a sua decisão nestas tarefas. Abra a tarefa e confirme com o Windows Hello no PC.</p><div id="ownerList" class="owner-list"></div></section>
 
 <section id="summary" class="summary home-only" aria-label="Resumo">
 <article class="stat card hi aura-host aura lift"><span class="aura-ring" aria-hidden="true"></span><div class="k"><svg class="icon" aria-hidden="true"><use href="#i-board"/></svg>Fábrica · em andamento</div><div class="v" id="statFab">—</div><div><div class="mix" id="statMix" aria-hidden="true"></div><div class="s" id="statFabSub" style="margin-top:8px">Consultando a fábrica…</div></div></article>
@@ -513,6 +530,7 @@ footer{flex-wrap:wrap;gap:6px}
 <div class="fa-hello" id="faHelloNote"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span><strong>Confirmação no PC.</strong> Aprovar, reabrir ou cancelar abre o Windows Hello (PIN ou biometria) na tela deste computador. Confira se o código ao lado do botão é o mesmo do Windows Hello; se não for, cancele. No celular, só leitura por enquanto.</span></div>
 <div id="faActions" class="fa-acts"></div>
 <p id="faMsg" class="section-note" role="status" aria-live="polite"></p>
+<button id="faReload" class="pill" type="button" hidden>Recarregar a página</button>
 </section></div></dialog>
 <dialog id="conversation" aria-labelledby="chatTitle">
 <div class="card-title"><h2 id="chatTitle">Hermes</h2><div class="inline"><button id="newChat" class="link">Nova conversa</button><button class="round" data-close aria-label="Fechar conversa">×</button></div></div>
@@ -744,6 +762,7 @@ function select(next){
  updateLens(true);
  $('heading').textContent={home:'Visão geral',agents:'Agentes',models:'Modelos',projects:'Projetos',usage:'Uso'}[page];
  for(const n of document.querySelectorAll('.home-only'))n.hidden=page!=='home';
+ drawOwner();
  $('agentsPanel').hidden=page!=='agents';$('modelsPanel').hidden=!['models','home'].includes(page);
  wakeFabrica();
  for(const [key,id] of Object.entries({agents:'activity',models:'catalog',projects:'projectsPanel',usage:'usagePanel'}))$(id).hidden=page!==key;
@@ -774,12 +793,16 @@ for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>shut(b.cl
 
 // Theme, preferences and the toast with Undo.
 let noticeTimer;
-function note(t,undo){
+// opts: {label, tone:'bad', ms}. With a modal drawer open the toast goes to the top layer (popover).
+function note(t,undo,opts={}){
  clearTimeout(noticeTimer);
  const n=$('panelNote'),u=$('noteUndo'),was=n.hidden;
- $('noteText').textContent=t;u.hidden=!undo;u.onclick=undo?()=>{n.hidden=true;undo()}:null;n.hidden=false;
+ $('noteText').textContent=t;u.textContent=opts.label||'Desfazer';u.hidden=!undo;u.onclick=undo?()=>{n.hidden=true;undo()}:null;n.hidden=false;
+ if(opts.tone)n.dataset.tone=opts.tone;else delete n.dataset.tone;
+ n.querySelector('use').setAttribute('href',opts.tone==='bad'?'#i-close':'#i-check');
+ if(n.showPopover)try{if(!n.popover)n.popover='manual';if(n.matches(':popover-open'))n.hidePopover();n.showPopover()}catch{}
  if(was&&motionOK())n.animate([{opacity:0,transform:'translate3d(-50%,16px,0) scale(.96)'},{opacity:1,transform:'translate3d(-50%,0,0) scale(1)'}],{duration:280,easing:'cubic-bezier(.2,1.25,.4,1)'});
- noticeTimer=setTimeout(()=>n.hidden=true,undo?7000:5500);
+ noticeTimer=setTimeout(()=>n.hidden=true,opts.ms||(undo?7000:5500));
 }
 function setTheme(t){
  const apply=()=>{docEl.dataset.theme=t;$('scheme').content=t;$('theme').setAttribute('aria-label',t==='dark'?'Usar tema claro':'Usar tema escuro');paint()};
@@ -1079,6 +1102,26 @@ const mb=n=>n>=1024?(n/1024).toFixed(1).replace('.',',')+' GB':n+' MB';
 const ms=n=>!Number.isFinite(n)?'—':n>=60000?(n/60000).toFixed(1).replace('.',',')+' min':n>=1000?(n/1000).toFixed(1).replace('.',',')+' s':Math.round(n)+' ms';
 const usd=micro=>(micro/1e6).toLocaleString('pt-BR',{style:'currency',currency:'USD',maximumFractionDigits:4});
 const gateText=t=>t.gate?.decision&&GATE[t.gate.decision]?'gate: '+GATE[t.gate.decision]:'';
+// Entrega e espera: textos vindos de fabrica_status (delivery, waiting_on, awaiting_owner).
+const DELIVERY={approved:'aprovada por você',pending:'pendente de você',rejected:'rejeitada por você'};
+const MISSING={gate:'gate',dono:'sua aprovação',rejeitada:'entrega rejeitada',encerrada:'dependência encerrada'};
+const OWNER_WHY={entrega:['Entrega aceita pelo gate','Falta a sua aprovação'],reavaliar:['Bloqueada, mas o gate aceitaria agora','Aprove para reavaliar'],tentativas:['Tentativas esgotadas','Reabra com +1 tentativa ou cancele']};
+const waitText=t=>t.waiting_on?.length?t.waiting_on.map(w=>'esperando '+w.task+' (falta: '+(MISSING[w.missing]||w.missing)+')').join(' · '):'';
+function drawOwner(){
+ const card=$('ownerCard'),items=fab?.awaiting_owner||[];
+ card.hidden=page!=='home'||!items.length;if(card.hidden)return;
+ $('ownerChip').textContent=items.length===1?'1 decisão':items.length+' decisões';
+ const list=$('ownerList');list.replaceChildren();
+ for(const o of items){
+  const why=OWNER_WHY[o.why]||[o.why,''],frees=fabList.filter(t=>t.waiting_on?.some(w=>w.task===o.id&&w.missing==='dono')).length;
+  const r=el('button','owner-row lift');r.type='button';
+  const txt=el('span','owner-txt');txt.append(el('strong','',why[0]),why[1]+(frees?' · libera '+frees+' tarefa(s)':''));
+  const code=el('code','',o.id);
+  r.append(code,roleBadge(o.role),txt,icon('right'));
+  r.setAttribute('aria-label','Tarefa '+o.id+': '+why[0]+'. '+why[1]+(frees?', libera '+frees+' tarefa(s)':'')+'. Abrir detalhes.');
+  r.onclick=()=>openTask(o.id,r);list.append(r);
+ }
+}
 function roleBadge(role){const r=ROLES.has(role)?role:'dev';return el('span','role role-'+r,role||'dev')}
 function pips(used,max){const p=el('span','pips');p.setAttribute('aria-hidden','true');for(let i=0;i<Math.min(max||0,8);i++)p.append(el('i',i<used?'on':''));return p}
 function ring(used,max){
@@ -1101,8 +1144,10 @@ function taskCard(t){
  top.append(roleBadge(t.role));
  const foot=el('span','task-foot');foot.append(pips(t.attempts_used,t.attempts_max),el('span','',t.attempts_used+'/'+t.attempts_max));
  const g=gateText(t);if(g)foot.append(el('span','gate gate-'+t.gate.decision,g));
- b.append(top,el('strong','',KIND[t.kind]||t.kind),foot);
- b.setAttribute('aria-label','Tarefa '+t.id+', '+(KIND[t.kind]||t.kind)+', '+COL_ONE[t.col]+', papel '+(t.role||'dev')+', tentativas '+t.attempts_used+' de '+t.attempts_max+(g?', '+g:''));
+ const dv=t.state==='completed'?DELIVERY[t.delivery]:'';if(dv)top.append(el('span','deliv deliv-'+t.delivery,dv));
+ const w=waitText(t);
+ b.append(top,el('strong','',KIND[t.kind]||t.kind),...(w?[el('span','task-wait',w)]:[]),foot);
+ b.setAttribute('aria-label','Tarefa '+t.id+', '+(KIND[t.kind]||t.kind)+', '+COL_ONE[t.col]+', papel '+(t.role||'dev')+', tentativas '+t.attempts_used+' de '+t.attempts_max+(g?', '+g:'')+(dv?', entrega '+dv:'')+(w?', '+w:''));
  b.onclick=()=>openTask(t.id,b);return b;
 }
 function drawBoard(d){
@@ -1221,7 +1266,7 @@ function drawInfo(d){
 }
 function drawFabrica(d){
  fab=d;fabError='';fabList=flatten(d);
- drawBoard(d);drawFlow(fabList);drawNext(d);drawInfo(d);summary();
+ drawOwner();drawBoard(d);drawFlow(fabList);drawNext(d);drawInfo(d);summary();
  if($('drawer').open&&drawerTask)openTask(drawerTask);
 }
 function fabricaDown(msg){
@@ -1250,7 +1295,11 @@ function openTask(id,origin){
  const facts=el('div');
  kv(facts,'Tentativas',t.attempts_used+' de '+t.attempts_max);
  kv(facts,'Gate de qualidade',t.gate?.decision?(GATE[t.gate.decision]||t.gate.decision)+(t.gate.failed?' · '+t.gate.failed+' verificação(ões) com falha':''):'Sem leitura',['accept','completed'].includes(t.gate?.decision)?'good':t.gate?.decision==='escalate'?'warn':'');
+ if(t.state==='completed'&&DELIVERY[t.delivery])kv(facts,'Entrega',DELIVERY[t.delivery],t.delivery==='approved'?'good':'warn');
+ const own=(fab?.awaiting_owner||[]).find(o=>o.id===t.id);
+ if(own)kv(facts,'Aguardando você',(OWNER_WHY[own.why]||[own.why,''])[1]||own.why,'warn');
  kv(facts,'Depende de',t.deps?.length?t.deps.join(', '):t.deps?'Nenhuma tarefa':'Não informado');
+ if(t.waiting_on?.length)kv(facts,'Esperando',waitText(t),'warn');
  if(t.parent)kv(facts,'Tarefa de origem',t.parent);
  b.append(facts);
  b.append(el('h3','','Medições'));
@@ -1348,6 +1397,7 @@ setQuality();camera(null);
 // Sem polling próprio: acompanha o ritmo da fábrica (modo econômico = 60 s) e não anima nada.
 (()=>{
  const box=$('fabrica-acoes'),acts=$('faActions'),msg=$('faMsg');
+ $('faReload').onclick=()=>location.reload();
  const names={aprovar:'Aprovar',reabrir:'Reabrir com +1 tentativa',cancelar:'Cancelar tarefa'};
  const stat={usada:'good',falhou:'warn',rejeitada:'warn',desatualizada:'',nao_confiavel:'warn',superada:''};
  const desk=matchMedia('(hover:hover) and (pointer:fine)');
@@ -1355,7 +1405,16 @@ setQuality();camera(null);
  const list=a=>a?.length?a.join(', '):'Nenhum';
  async function call(path,body){
   const r=await fetch(path,body?{method:'POST',headers:{'X-Painel':'1','Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(185000)}:{cache:'no-store',signal:AbortSignal.timeout(8000)});
-  const d=await r.json();if(!r.ok||d.error)throw Error(d.error||'Fábrica indisponível.');return d;
+  let d;try{d=await r.json()}catch{d={}}
+  if(!r.ok||d.error){const e=Error(d.error||(r.status===403?'Sessão do painel ausente ou expirada.':'Fábrica indisponível.'));
+   // Painel reiniciado ou cookie expirado: o servidor recusa a sessão; só recarregar a página resolve.
+   e.session=r.status===403||/^Sessão do painel/.test(d.error||'');throw e}
+  return d;
+ }
+ const STATE_TXT={completed:'concluída',ready:'pronta',validating:'em validação',blocked:'bloqueada',cancelled:'cancelada',running:'rodando'};
+ const DELIV_TXT={approved:'entrega aprovada por você',pending:'entrega pendente de você',rejected:'entrega rejeitada',not_applicable:'sem entrega a aprovar'};
+ function done(d){
+  return 'Feito: '+(names[d.action]||d.action)+' '+d.task+' · '+(STATE_TXT[d.state]||d.state)+(d.state==='completed'&&DELIV_TXT[d.delivery_decision]?' · '+DELIV_TXT[d.delivery_decision]:'')+(d.action==='reabrir'?' · '+d.attempts_max+' tentativas':'')+(d.cleanup_pending?.length?' · limpeza pendente de '+d.cleanup_pending.length+' worktree(s)':'');
  }
  function draw(d){
   const g=d.gate,gate=$('faGate'),ev=$('faEvidence'),at=$('faAttempts'),ck=$('faCheck');
@@ -1366,7 +1425,8 @@ setQuality();camera(null);
   kv(gate,'Critérios com falha',list(g.failed.map(f=>(f.criterion_id||'geral')+' · '+f.kind+' ('+f.evidence_id+')')),g.failed.length?'warn':'');
   kv(gate,'Revisões rejeitadas',list(g.rejected_reviews),g.rejected_reviews.length?'warn':'');
   if(g.accepted)kv(gate,'Aceita pelo gate com',list(g.accepted.evidence_ids),'good');
-  kv(gate,'Papel · entrega',d.task.role+' · '+d.task.delivery_decision);
+  kv(gate,'Papel · entrega',d.task.role+' · '+(d.task.state==='completed'||d.task.delivery_decision!=='pending'?DELIV_TXT[d.task.delivery_decision]||d.task.delivery_decision:'entrega ainda não aceita pelo gate'),d.task.state==='completed'&&d.task.delivery_decision==='pending'?'warn':d.task.delivery_decision==='approved'?'good':'');
+  if(d.task.waiting_on?.length)kv(gate,'Esperando',d.task.waiting_on.map(w=>w.task+' (falta: '+(MISSING[w.missing]||w.missing)+')').join(' · '),'warn');
   if(!d.evidence.length)ev.append(el('p','section-note','Nenhuma evidência registrada.'));
   for(const e of d.evidence)kv(ev,e.id+' · '+e.kind+(e.attempt?' · t'+e.attempt:''),e.result+' · '+e.status.replace('_',' ')+(e.reviewer?' · '+e.reviewer:''),stat[e.status]);
   if(!d.attempts.length)at.append(el('p','section-note','Nenhuma tentativa aberta.'));
@@ -1391,9 +1451,13 @@ setQuality();camera(null);
    const tag=el('span','fa-code',p.code);tag.title='Código que aparece no Windows Hello';tag.setAttribute('aria-label','Código de conferência '+p.code.split('').join(' '));row.append(tag);
    msg.textContent='Confirme no Windows Hello, na tela do PC, só se o código for '+p.code+': '+(names[action]||action)+' '+p.task+'.';
    const d=await call('/api/fabrica/acao/confirmar',{nonce:p.nonce});
-   msg.textContent='Feito: '+(names[d.action]||d.action)+' · estado '+d.state+(d.cleanup_pending?.length?' · limpeza pendente de '+d.cleanup_pending.length+' worktree(s)':'');
+   msg.textContent=done(d);note(msg.textContent,null,{ms:9000});
    wakeFabrica();
-  }catch(e){msg.textContent=e.message}
+  }catch(e){
+   if(e.session){$('faReload').hidden=false;msg.textContent='Sessão do painel expirou (painel reiniciado?): recarregue a página no PC e tente de novo. Nada foi alterado.';
+    note(msg.textContent,()=>location.reload(),{label:'Recarregar',tone:'bad',ms:15000})}
+   else{msg.textContent='Não foi possível '+(names[action]||action).toLowerCase()+': '+e.message;note(msg.textContent,null,{tone:'bad',ms:11000})}
+  }
   finally{busy=false;box.removeAttribute('aria-busy');const keep=msg.textContent;await load(id);msg.textContent=keep}
  }
  const base=openTask;

@@ -392,6 +392,39 @@ def verdict_of(store_, catalog, project_id, task, conn):
     return dict(quality_gate.decide(catalog, project_id, task['id'], agents), preview=False)
 
 
+def missing_of(dependency, dep_task):
+    """What a dependency still lacks, with the same rule as task_scheduler.plan; None when resolved.
+
+    'gate': not completed by the quality gate yet; 'dono': accepted, waiting for the owner's approval;
+    'rejeitada': the owner rejected the delivery; 'encerrada': cancelled or failed, it never releases."""
+    if dep_task is None:
+        return 'gate'
+    if dep_task['state'] in ('cancelled', 'failed'):
+        return 'encerrada'
+    if dep_task['state'] != 'completed':
+        return 'gate'
+    decision = dep_task['delivery_decision']
+    if decision == 'rejected':
+        return 'rejeitada'
+    if decision not in ('approved', 'not_applicable') or (
+            dependency.get('condition') == 'approved' and decision != 'approved'):
+        return 'dono'
+    return None
+
+
+def waiting_on(task, tasks):
+    """Unresolved dependencies of a ready task: [{'task': id8, 'missing': ...}]."""
+    if task['state'] != 'ready':
+        return []
+    out = []
+    for d in task.get('dependencies') or []:
+        if isinstance(d, dict) and d.get('task_id'):
+            missing = missing_of(d, tasks.get(d['task_id']))
+            if missing:
+                out.append({'task': short(d['task_id']), 'missing': missing})
+    return out
+
+
 def _live_attempts(catalog, task_id):
     """Attempts a provider may still be running; only the dispatcher can stop those."""
     return [a for a in _of_task(catalog, 'Attempt', task_id)
@@ -471,6 +504,9 @@ def detail(project_name, task_ref):
                      'revision': task['revision'], 'attempts_used': task['retry_budget']['used_attempts'],
                      'attempts_max': task['retry_budget']['max_attempts'],
                      'delivery_decision': task['delivery_decision'],
+                     'waiting_on': waiting_on(task, {e['data']['id']: e['data'] for e in catalog.values()
+                                                     if e['kind'] == 'Task'
+                                                     and e['data']['project_id'] == project_id}),
                      'reason': _clean(task.get('blocked_reason', ''), 300),
                      'criteria': [{'id': c['id'], 'kinds': c['required_evidence_kinds']}
                                   for c in task['acceptance_criteria']]},

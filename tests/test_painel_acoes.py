@@ -692,7 +692,7 @@ class HttpTests(Base):
     def setUp(self):
         super().setUp()
         self.server = painel_local.ThreadingHTTPServer((painel_local.HOST, 0), painel_local.Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.cookie = None
@@ -823,6 +823,15 @@ class HttpTests(Base):
         self.assertEqual(self.request('/api/fabrica/acao/confirmar', 'GET')[0], 404)
         self.assertEqual(self.store.get(tid)['state'], 'blocked')
 
+    def test_old_cookie_after_a_restart_reads_as_session_expired(self):
+        tid, _ = self.escalated()
+        self.session()
+        with mock.patch.object(acoes, 'PROOF', acoes.OwnerProof(self.hello, self.clock)):  # panel restarted
+            code, out = self.request('/api/fabrica/acao/pedir', 'POST',
+                                     {'project': 'proja', 'task': tid[:8], 'action': 'cancelar'})
+        self.assertEqual((code, out['error']), (400, acoes.MESSAGES['session']))
+        self.assertEqual((self.hello.asked, self.store.get(tid)['state']), ([], 'blocked'))
+
 
 class CompletedLabelTests(Base):
     def test_completed_task_reads_as_completed_by_the_gate(self):
@@ -838,6 +847,94 @@ class CompletedLabelTests(Base):
         self.assertEqual(acoes.detail('proja', tid[:8])['gate']['decision'], 'completed')
         html = (Path(__file__).resolve().parents[1] / 'dashboard.html').read_text(encoding='utf-8')
         self.assertIn("completed:'concluída pelo gate'", html)
+
+
+class AwaitingOwnerTests(Base):
+    """'Aguardando voce': same actions as allowed(), dependencies explain what is missing."""
+
+    def completed(self, proj='proja', **kw):
+        tid = self.call(proj, 'task_create', requirements=[{'id': 'r1', 'text': 'x'}],
+                        acceptance_criteria=CRIT, **kw)['task_id']
+        aid, token = self.attempt(proj, tid)
+        gc.record_review(self.store, aid, 'revisor-a', 'pass', ['c1'], 'ok')
+        dispatch.report(self.store, aid, token)
+        self.assertEqual(gate.apply(self.store, self.pid[proj], tid)['task_state'], 'completed')
+        return tid
+
+    def dependent(self, dep, condition='completed', proj='proja'):
+        return self.call(proj, 'task_create', requirements=[{'id': 'r1', 'text': 'y'}], acceptance_criteria=CRIT,
+                         dependencies=[{'task_id': dep, 'condition': condition}])['task_id']
+
+    def snap(self, proj='proja'):
+        return fabrica_status.snapshot(self.store, self.pid[proj])
+
+    def card(self, snap, tid):
+        return next(t for g in snap['tasks'].values() for t in g if t['id'] == tid[:8])
+
+    def test_accepted_delivery_waits_for_the_owner_and_holds_the_dependent(self):
+        a = self.completed()
+        b = self.dependent(a)
+        s = self.snap()
+        self.assertEqual(s['awaiting_owner'], [{'id': a[:8], 'kind': 'implementation', 'role': 'dev',
+                                                'state': 'completed', 'actions': ['aprovar'], 'why': 'entrega'}])
+        self.assertEqual(self.card(s, a)['delivery'], 'pending')
+        self.assertEqual(self.card(s, b)['waiting_on'], [{'task': a[:8], 'missing': 'dono'}])
+        self.assertEqual(acoes.detail('proja', b[:8])['task']['waiting_on'], [{'task': a[:8], 'missing': 'dono'}])
+        # the list reads exactly what allowed() offers
+        self.assertEqual(acoes.detail('proja', a[:8])['actions'], s['awaiting_owner'][0]['actions'])
+        self.owner('aprovar', a)
+        s = self.snap()
+        self.assertEqual(s['awaiting_owner'], [])
+        self.assertEqual(self.card(s, a)['delivery'], 'approved')
+        self.assertEqual(self.card(s, b)['waiting_on'], [])
+        self.assertEqual(acoes.detail('proja', b[:8])['task']['waiting_on'], [])
+
+    def test_dependency_not_accepted_yet_is_missing_the_gate(self):
+        a = self.call('proja', 'task_create', requirements=[{'id': 'r1', 'text': 'x'}],
+                      acceptance_criteria=CRIT)['task_id']
+        b = self.dependent(a, 'approved')
+        s = self.snap()
+        self.assertEqual(self.card(s, b)['waiting_on'], [{'task': a[:8], 'missing': 'gate'}])
+        self.assertEqual(self.card(s, a)['waiting_on'], [])
+        self.assertEqual(s['awaiting_owner'], [])  # 'cancelar' alone on a ready task is not a wait
+
+    def test_escalated_with_exhausted_budget_asks_to_reopen(self):
+        tid, aid = self.escalated()
+        [item] = self.snap()['awaiting_owner']
+        self.assertEqual((item['id'], item['actions'], item['why']), (tid[:8], ['reabrir'], 'tentativas'))
+        gc.record_review(self.store, aid, 'revisor-b', 'pass', ['c1'], 'ok agora')
+        [item] = self.snap()['awaiting_owner']
+        self.assertEqual((item['actions'], item['why']), (['aprovar', 'reabrir'], 'reavaliar'))
+        self.assertEqual(item['actions'], [a for a in acoes.detail('proja', tid[:8])['actions'] if a != 'cancelar'])
+
+    def test_awaiting_owner_is_read_only_and_project_isolated(self):
+        a = self.completed()
+        before = self.store.get(a)['revision']
+        self.assertEqual(self.snap('projb')['awaiting_owner'], [])
+        self.assertEqual(len(self.snap()['awaiting_owner']), 1)
+        self.assertEqual(self.store.get(a)['revision'], before)
+        self.assertEqual(self.hello.asked, [])
+
+    def test_missing_follows_the_scheduler_rule(self):
+        task = {'state': 'completed', 'delivery_decision': 'pending'}
+        cases = [({'state': 'running', 'delivery_decision': 'pending'}, 'completed', 'gate'),
+                 (task, 'completed', 'dono'),
+                 (dict(task, delivery_decision='approved'), 'approved', None),
+                 (dict(task, delivery_decision='not_applicable'), 'completed', None),
+                 (dict(task, delivery_decision='rejected'), 'completed', 'rejeitada'),
+                 ({'state': 'cancelled', 'delivery_decision': 'pending'}, 'completed', 'encerrada'),
+                 (None, 'completed', 'gate')]
+        for dep, condition, expected in cases:
+            self.assertEqual(acoes.missing_of({'task_id': 'x', 'condition': condition}, dep), expected, dep)
+
+    def test_page_shows_owner_card_delivery_and_reload_hint(self):
+        html = (Path(__file__).resolve().parents[1] / 'dashboard.html').read_text(encoding='utf-8')
+        for text in ('id="ownerCard"', 'Aguardando você', "pending:'pendente de você'",
+                     "approved:'aprovada por você'", "'esperando '", "' (falta: '", "dono:'sua aprovação'",
+                     'recarregue a página', "label:'Recarregar'", '/^Sessão do painel/'):
+            self.assertIn(text, html)
+        self.assertTrue(acoes.MESSAGES['session'].startswith('Sessão do painel'))
+        self.assertTrue(acoes.MESSAGES['duplicate'].startswith('Sessão do painel'))
 
 
 class SecretTests(unittest.TestCase):

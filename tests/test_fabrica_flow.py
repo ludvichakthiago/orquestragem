@@ -653,6 +653,138 @@ class FlowTests(unittest.TestCase):
             code = fabrica.main(['gate-eval', '--task', 'T'])
         self.assertEqual((code, json.loads(out.getvalue())['error']), (1, 'motor: retry budget exhausted'))
 
+    # --- dependencias entre tarefas (task_create dependencies / fabrica create --depends-on) ---
+    BODY = dict(requirements=[{'id': 'r1', 'text': 'depois da primeira'}],
+                acceptance_criteria=[{'id': 'c1', 'description': 'd', 'required_evidence_kinds': ['test']}])
+
+    def accept_current(self):
+        self.deliver()
+        self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
+        self.call('gate_review', agent_id='revisor-claude', token=self.reviewer, attempt_id=self.attempt,
+                  result='pass', criterion_ids=['c1'], notes='conferido')
+        done = self.call('gate_apply', task_id=self.task)
+        self.assertEqual((done['decision'], done['task_state']), ('accept', 'completed'))
+
+    def approve_delivery(self, tid):
+        import painel_acoes
+        with self.store.transaction() as conn:
+            task = self.store.get(tid, conn)
+            subject = self.store.get(self.store.acceptances(tid, conn)[-1]['basis']['subject_id'], conn)
+            approval = painel_acoes._approval(self.store, conn, self.pid, task, subject, 'approve_delivery',
+                                              'approved', 'teste')
+            self.store.owner_decision(tid, approval['id'], task['revision'], conn=conn)
+
+    def test_dependent_task_waits_for_gate_and_delivery_approval_then_is_admitted(self):
+        import fabrica_status
+        first = self.task
+        made = self.call('task_create', dependencies=[{'task_id': first, 'condition': 'completed'}], **self.BODY)
+        dep = made['task_id']
+        self.assertEqual(made['dependencies'], [{'task_id': first, 'condition': 'completed'}])
+        self.assertEqual(self.store.get(dep)['dependencies'], [{'task_id': first, 'condition': 'completed'}])
+        self.assertEqual(self.call('task_plan')['waiting'], {dep: [first]})
+        listed = {t['id']: t for t in fabrica_status.snapshot(self.store, self.pid)['tasks']['ready']}
+        self.assertEqual(listed[fabrica_status.short(dep)]['deps'], [fabrica_status.short(first)])  # o cartao Fabrica mostra a dependencia
+        with self.assertRaisesRegex(ContractError, 'dependencies'):
+            self.call('task_admit', task_id=dep, expected_revision=2, request_id=str(uuid.uuid4()))
+        out = self.call('dispatch', task_id=dep)
+        self.assertEqual(out['decision'], 'not_admitted')
+        self.assertFalse([e for e in self.store.catalog().values()
+                          if e['kind'] == 'Attempt' and e['data']['task_id'] == dep])
+        self.accept_current()
+        # implementacao concluida pelo gate ainda espera a aprovacao de entrega do dono (scheduler P0.3)
+        self.assertEqual(self.call('task_plan')['waiting'], {dep: [first]})
+        with self.assertRaises(ContractError):
+            self.call('task_admit', task_id=dep, expected_revision=2, request_id=str(uuid.uuid4()))
+        self.approve_delivery(first)
+        self.assertEqual(self.call('task_plan')['ready'], [dep])
+        admitted = self.call('task_admit', task_id=dep, expected_revision=2, request_id=str(uuid.uuid4()))
+        self.assertEqual(admitted['state'], 'running')
+
+    def test_dependency_on_analysis_task_is_released_by_the_gate_alone(self):
+        self.store.transition('Task', self.task, 'cancelled', expected_revision=2, reason='libera o slot')
+        first = self.call('task_create', kind='analysis', **self.BODY)['task_id']
+        dep = self.call('task_create', dependencies=[{'task_id': first}], **self.BODY)['task_id']
+        self.assertEqual(self.store.get(dep)['dependencies'], [{'task_id': first, 'condition': 'completed'}])
+        with self.assertRaises(ContractError):
+            self.call('task_admit', task_id=dep, expected_revision=2, request_id=str(uuid.uuid4()))
+        self.task = first
+        self.accept_current()
+        self.assertEqual(self.call('task_admit', task_id=dep, expected_revision=2,
+                                   request_id=str(uuid.uuid4()))['state'], 'running')
+
+    def test_task_create_without_dependencies_keeps_the_old_shape(self):
+        made = self.call('task_create', **self.BODY)
+        self.assertEqual((made['dependencies'], self.store.get(made['task_id'])['dependencies']), ([], []))
+        self.assertEqual(self.call('task_create', dependencies=None, **self.BODY)['dependencies'], [])
+
+    def test_task_create_refuses_bad_dependencies(self):
+        first = self.task
+        own = str(uuid.uuid5(uuid.UUID(self.pid), 'task:auto'))
+        cancelled = self.call('task_create', **self.BODY)['task_id']
+        self.store.transition('Task', cancelled, 'cancelled', expected_revision=2, reason='teste')
+        analysis = self.call('task_create', kind='analysis', **self.BODY)['task_id']
+        other = task()
+        other.update(project_id=str(uuid.uuid4()), state='draft', dependencies=[])
+        self.store.insert('Task', other)
+        cases = [
+            ({'request_id': 'auto', 'dependencies': [{'task_id': own}]}, 'si mesma'),
+            ({'dependencies': [{'task_id': str(uuid.uuid4())}]}, 'nao existe'),
+            ({'dependencies': [{'task_id': other['id']}]}, 'nao existe'),
+            ({'dependencies': [{'task_id': first, 'condition': 'done'}]}, 'condition'),
+            ({'dependencies': [{'task_id': first, 'condition': None}]}, 'condition'),
+            ({'dependencies': [{'task_id': first}, {'task_id': first, 'condition': 'approved'}]}, 'repetida'),
+            ({'dependencies': [{'task_id': first[:8]}]}, 'task_id completo'),
+            ({'dependencies': [{'task_id': first.upper()}]}, 'task_id completo'),
+            ({'dependencies': [{'task_id': 7}]}, 'task_id'),
+            ({'dependencies': [{'task_id': first, 'extra': 1}]}, 'cada item'),
+            ({'dependencies': [first]}, 'cada item'),
+            ({'dependencies': {'task_id': first}}, 'lista'),
+            ({'dependencies': [{'task_id': str(uuid.uuid4())} for _ in range(17)]}, 'lista'),
+            ({'dependencies': [{'task_id': cancelled}]}, 'cancelled'),
+            ({'dependencies': [{'task_id': analysis, 'condition': 'approved'}]}, 'analysis'),
+        ]
+        for extra, message in cases:
+            before = len(self.store.catalog())
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, message):
+                self.call('task_create', **dict(self.BODY, **extra))
+            self.assertEqual(len(self.store.catalog()), before)
+        # replay do mesmo request_id com outras dependencias e recusado
+        self.call('task_create', request_id='dep-1', dependencies=[{'task_id': first}], **self.BODY)
+        with self.assertRaisesRegex(ValueError, 'request_id'):
+            self.call('task_create', request_id='dep-1', **self.BODY)
+        self.assertTrue(self.call('task_create', request_id='dep-1', dependencies=[{'task_id': first}],
+                                  **self.BODY)['replay'])
+
+    def test_dependency_cycle_is_refused(self):
+        # o grafo gravado so aponta para tarefas que ja existiam, entao o ciclo nao nasce pela API;
+        # a checagem cobre mesmo assim um catalogo em que uma tarefa ja aponta para o id novo
+        new, a, b = (str(uuid.uuid4()) for _ in range(3))
+        catalog = {a: {'kind': 'Task', 'data': {'id': a, 'project_id': self.pid, 'state': 'ready',
+                                                 'delivery_decision': 'pending',
+                                                 'dependencies': [{'task_id': b, 'condition': 'completed'}]}},
+                   b: {'kind': 'Task', 'data': {'id': b, 'project_id': self.pid, 'state': 'ready',
+                                                 'delivery_decision': 'pending',
+                                                 'dependencies': [{'task_id': new, 'condition': 'completed'}]}}}
+        with self.assertRaisesRegex(ValueError, 'ciclo'):
+            panel.dependency_check(catalog, self.pid, new, [{'task_id': a, 'condition': 'completed'}])
+        catalog[b]['data']['dependencies'] = []
+        panel.dependency_check(catalog, self.pid, new, [{'task_id': a, 'condition': 'completed'}])
+
+    def test_cli_create_depends_on_parses_id_and_condition(self):
+        base = ['create', '--requirement', 'r', '--criterion', 'c1|ok|test']
+        args = fabrica.parser().parse_args(base + ['--depends-on', 'A1', '--depends-on', 'B2:approved',
+                                                   '--depends-on', 'C3:completed'])
+        self.assertEqual(fabrica.build(args)['dependencies'],
+                         [{'task_id': 'A1', 'condition': 'completed'}, {'task_id': 'B2', 'condition': 'approved'},
+                          {'task_id': 'C3', 'condition': 'completed'}])
+        self.assertNotIn('dependencies', fabrica.build(fabrica.parser().parse_args(base)))
+        for bad in ('A1:done', ':approved', ''):
+            with self.assertRaises(SystemExit):
+                fabrica.build(fabrica.parser().parse_args(base + ['--depends-on', bad]))
+        with patch.object(fabrica, 'call', return_value={'task_id': 'x'}) as sent, redirect_stdout(io.StringIO()):
+            self.assertEqual(fabrica.main(base + ['--depends-on', self.task]), 0)
+        self.assertEqual(sent.call_args[0][0]['dependencies'], [{'task_id': self.task, 'condition': 'completed'}])
+
 
 if __name__ == '__main__':
     unittest.main()

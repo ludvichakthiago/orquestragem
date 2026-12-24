@@ -50,7 +50,6 @@ if not ORCA and os.environ.get("LOCALAPPDATA"):
     if bundled.is_file():
         ORCA = str(bundled)
 NVIDIA = shutil.which("nvidia-smi")
-TASKLIST = shutil.which("tasklist")
 WORKERS = ThreadPoolExecutor(max_workers=6)
 
 
@@ -113,11 +112,38 @@ def ollama():
 
 
 
-def monitor_status():
-    """Report startup task and managed model state without exposing process data."""
-    result = {"task": "unknown", "running": False, "model": None, "gateway": "unknown",
-              "coderBridge": False, "coderReady": False, "coderFreeMB": None,
-              "source": "Windows task scheduler + Ollama loopback"}
+MONITOR_MODELS = ("qwen3.5:9b-hermes-fast", "qwen2.5-coder:14b", "gemma4:12b-worker-local",
+                  "qwen3.5:4b-worker-local")
+# One CIM query per cycle answers every process question: the VRAM monitor, the Hermes gateway
+# (python ... hermes_cli.main gateway run, or hermes.exe gateway run) and hermes.exe itself.
+# Never call `hermes gateway status`: it is slow (~5 s) and tries to restart gateways.
+PROCESS_QUERY = (
+    "$p=@(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe' OR Name='python.exe' "
+    "OR Name='pythonw.exe' OR Name='hermes.exe'\");"
+    "$v=@($p|Where-Object{$_.Name -eq 'powershell.exe' -and $_.ProcessId -ne $PID -and "
+    "$_.CommandLine -match 'hermes-vram\\.ps1'}).Count;"
+    "$g=@($p|Where-Object{$_.CommandLine -match 'gateway\\s+run' -and ($_.Name -eq 'hermes.exe' -or "
+    "$_.CommandLine -match 'hermes_cli\\.main')}).Count;"
+    "$h=@($p|Where-Object{$_.Name -eq 'hermes.exe'}).Count;"
+    "\"$v $g $h\"")
+
+
+def processes():
+    """Counts of VRAM monitor, gateway and hermes.exe processes; None when CIM is unavailable."""
+    try:
+        raw = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PROCESS_QUERY],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).decode("ascii", "ignore").split()
+        vram, gateway, exe = (int(part) for part in raw)
+        return {"vram": vram, "gateway": gateway, "hermesExe": exe}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def startup_task():
+    """Scheduled task state plus the installed Coder bridge files (both change rarely)."""
+    result = {"task": "unknown", "coderBridge": False}
     try:
         raw = subprocess.check_output(
             ["schtasks.exe", "/Query", "/TN", "HermesOrcaVRAM", "/FO", "CSV", "/NH"],
@@ -125,60 +151,44 @@ def monitor_status():
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         row = next(csv.reader([raw.decode("utf-8-sig", "replace")]))
         if len(row) >= 3:
-            result["task"] = "ready" if row[2].strip().casefold() in {"ready", "pronto"} else (
-                "running" if row[2].strip().casefold() in {"running", "em execução"} else "unknown")
+            state = row[2].strip().casefold()
+            result["task"] = "ready" if state in {"ready", "pronto"} else (
+                "running" if state in {"running", "em execução"} else "unknown")
     except (OSError, subprocess.SubprocessError, ValueError, StopIteration):
         pass
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    installed = local / "hermes/skills/devops/orca-gestor/scripts/programador.py"
+    gateway_source = local / "hermes/hermes-agent/gateway/run_turn_runner.py"
     try:
-        processes = subprocess.check_output(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "@(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | "
-             "Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'hermes-vram\\.ps1' }).Count"],
-            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).decode("ascii", "ignore").strip()
-        result["running"] = processes == "1"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    result["task"] = "running" if result["running"] else result["task"]
-    try:
-        cli = Path(os.environ.get("LOCALAPPDATA", "")) / "hermes/bin/hermes.exe"
-        check = subprocess.run([str(cli), "gateway", "status"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        result["gateway"] = "running" if check.returncode == 0 and b"Gateway is running" in check.stdout else "stopped"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    conn = http.client.HTTPConnection(HOST, 11434, timeout=2)
-    try:
-        conn.request("GET", "/api/ps")
-        response = conn.getresponse()
-        if response.status == 200:
-            models = json.loads(response.read(1024 * 1024)).get("models", [])
-            names = {m.get("name") for m in models if isinstance(m, dict)}
-            result["model"] = next((name for name in (
-                "qwen3.5:9b-hermes-fast", "qwen2.5-coder:14b", "gemma4:12b-worker-local",
-                "qwen3.5:4b-worker-local") if name in names), None)
-            try:
-                memory = gpu()
-                if memory:
-                    result["coderFreeMB"] = max(0, memory["totalMB"] - memory["usedMB"])
-                    result["coderReady"] = ("qwen2.5-coder:14b" in names or result["coderFreeMB"] >= 11100)
-            except (OSError, ValueError, TypeError):
-                pass
-            installed = (Path(os.environ.get("LOCALAPPDATA", "")) /
-                         "hermes/skills/devops/orca-gestor/scripts/programador.py")
-            gateway_source = (Path(os.environ.get("LOCALAPPDATA", "")) /
-                             "hermes/hermes-agent/gateway/run_turn_runner.py")
-            try:
-                route_applied = gateway_source.is_file() and "Orca: the 32K Coder is a worker" in gateway_source.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                route_applied = False
-            result["coderBridge"] = installed.is_file() and route_applied
-    except (OSError, http.client.HTTPException, ValueError, TypeError):
-        pass
-    finally:
-        conn.close()
+        route_applied = gateway_source.is_file() and "Orca: the 32K Coder is a worker" in gateway_source.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        route_applied = False
+    result["coderBridge"] = installed.is_file() and route_applied
     return result
+
+
+def compose_monitor(task, procs, models, memory):
+    """Monitor card from already collected probes; no subprocess here."""
+    result = {"task": task.get("task", "unknown"), "running": False, "model": None,
+              "gateway": "unknown", "coderBridge": False, "coderReady": False, "coderFreeMB": None,
+              "source": "Windows task scheduler + Ollama loopback"}
+    if procs is not None:
+        result["running"] = procs["vram"] == 1
+        result["gateway"] = "running" if procs["gateway"] > 0 else "stopped"
+    result["task"] = "running" if result["running"] else result["task"]
+    if models.get("online"):
+        names = {m.get("name") for m in models.get("models", []) if isinstance(m, dict)}
+        result["model"] = next((name for name in MONITOR_MODELS if name in names), None)
+        if memory:
+            result["coderFreeMB"] = max(0, memory["totalMB"] - memory["usedMB"])
+            result["coderReady"] = "qwen2.5-coder:14b" in names or result["coderFreeMB"] >= 11100
+        result["coderBridge"] = bool(task.get("coderBridge"))
+    return result
+
+
+def monitor_status():
+    """Startup task, managed model and gateway state without exposing process data."""
+    return compose_monitor(startup_task(), processes(), ollama(), gpu())
 
 
 
@@ -218,45 +228,74 @@ def orca():
 
 
 
-def hermes():
+def hermes(procs=None):
     """Online when hermes.exe runs or the gateway runs as python ... hermes_cli.main gateway run."""
-    output = command(TASKLIST, "/FI", "IMAGENAME eq hermes.exe", "/FO", "CSV", "/NH")
-    if '"hermes.exe"' in output.lower():
-        return {"online": True}
-    try:
-        count = subprocess.check_output(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" | "
-             "Where-Object { $_.CommandLine -match 'hermes_cli\\.main' -and $_.CommandLine -match 'gateway\\s+run' }).Count"],
-            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).decode("ascii", "ignore").strip()
-        return {"online": count.isdigit() and int(count) > 0}
-    except (OSError, subprocess.SubprocessError):
-        return {"online": False}
+    procs = processes() if procs is None else procs
+    return {"online": bool(procs) and (procs["hermesExe"] > 0 or procs["gateway"] > 0)}
 
 
 class Snapshot:
-    def __init__(self):
+    """Stale-while-revalidate cache: each probe has its own TTL and refreshes in the background.
+
+    A request never waits for a refresh, except the very first reading of a probe and a GitHub
+    re-read after the login flow changed. "ages" tells the client how old each reading is (s).
+    """
+    PROBES = {"github": (github, 60), "ollama": (ollama, 5), "gpu": (gpu, 5), "orca": (orca, 30),
+              "processes": (processes, 20), "task": (startup_task, 60)}
+
+    def __init__(self, probes=None):
         self.lock = threading.Lock()
-        self.cache = {}
+        self.probes = dict(probes or self.PROBES)
+        self.values = {}     # name -> (stamp, value)
+        self.running = {}    # name -> Future
         self.last_flow = None
 
-    def read(self):
+    def _run(self, name):
+        try:
+            value = self.probes[name][0]()
+        except Exception:
+            value = None
         with self.lock:
-            flow = get_login_status()
+            self.values[name] = (monotonic(), value)
+            self.running.pop(name, None)
+        return value
+
+    def refresh(self, wait=()):
+        """Start every stale probe in the background; block only on names in `wait`."""
+        with self.lock:
+            now, waiting = monotonic(), []
+            for name, (_, ttl) in self.probes.items():
+                stamp = self.values.get(name, (None,))[0]
+                fresh = stamp is not None and now - stamp < ttl
+                if not fresh and name not in self.running:
+                    self.running[name] = WORKERS.submit(self._run, name)
+                if name in self.running and (stamp is None or name in wait):
+                    waiting.append(self.running[name])
+        for future in waiting:
+            future.result()
+
+    def read(self):
+        flow = get_login_status()
+        wait = ()
+        with self.lock:
             if flow.get("state") != self.last_flow and flow.get("state") != "pending":
-                self.cache.pop("github", None)
+                self.values.pop("github", None)
+                wait = ("github",)
             self.last_flow = flow.get("state")
-            pending = {}
-            for probe, ttl in [(github, 60), (ollama, 2), (gpu, 2), (orca, 5), (hermes, 5), (monitor_status, 5)]:
-                key = probe.__name__
-                if self.cache.get(key, (0,))[0] <= monotonic():
-                    pending[key] = (WORKERS.submit(probe), ttl)
-            for key, (future, ttl) in pending.items():
-                value = future.result()
-                self.cache[key] = (monotonic() + ttl, value)
-            return {**{key: data for key, (_, data) in self.cache.items()},
-                    "loginFlow": get_login_status()}
+        self.refresh(wait)
+        with self.lock:
+            now = monotonic()
+            got = {name: value for name, (_, value) in self.values.items()}
+            ages = {name: round(now - stamp, 1) for name, (stamp, _) in self.values.items()}
+        models = got.get("ollama") or {"online": False, "models": []}
+        memory = got.get("gpu")
+        procs = got.get("processes")
+        return {"github": got.get("github") or {"login": None, "repo": None, "permission": None},
+                "ollama": models, "gpu": memory,
+                "orca": got.get("orca") or {"online": False, "agents": []},
+                "hermes": hermes(procs) if procs is not None else {"online": False},
+                "monitor_status": compose_monitor(got.get("task") or {}, procs, models, memory),
+                "ages": ages, "loginFlow": get_login_status()}
 
 
 SNAPSHOT = Snapshot()
@@ -450,6 +489,7 @@ if __name__ == "__main__":
         with ExclusiveHTTPServer((HOST, PORT), Handler) as server:
             metricas = controle.metricas
             metricas._cpu()
+            WORKERS.submit(SNAPSHOT.refresh)  # warm the probes before the first poll
             print(f"Painel em {ORIGIN}/  |  Ctrl+C encerra o servidor.", flush=True)
             if "--abrir" in sys.argv:
                 webbrowser.open(ORIGIN + "/")

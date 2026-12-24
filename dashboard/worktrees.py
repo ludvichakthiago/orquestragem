@@ -3,6 +3,8 @@
 Worktrees live outside the repository. Removal never discards uncommitted work
 and never deletes the attempt branch, so both sides of a conflict stay intact.
 """
+import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -53,6 +55,75 @@ def create(repo, root, task_id, number, *, base_ref='HEAD'):
     path.parent.mkdir(parents=True, exist_ok=True)
     _git(repo, 'worktree', 'add', '-b', branch, str(path), base)
     return {'path': str(path), 'branch': branch, 'base_commit': base, 'replay': False}
+
+
+class DependencyConflict(ContractError):
+    """The deliveries of the dependencies do not merge cleanly onto the owner's HEAD."""
+
+    def __init__(self, message, paths, commit):
+        super().__init__(message)
+        self.paths, self.commit = paths, commit
+
+
+BASE_REFS = 'refs/fabrica/base/'
+NO_HOOKS = ('-c', 'core.hooksPath=NUL')
+
+
+def _sha(repo, ref):
+    return _git(repo, 'rev-parse', '--verify', _ref(ref) + '^{commit}').stdout.strip()
+
+
+def _is_ancestor(repo, a, b):
+    return _git(repo, 'merge-base', '--is-ancestor', a, b, ok=(0, 1)).returncode == 0
+
+
+def dependency_base(repo, commits, *, label):
+    """Base commit for an attempt whose dependencies delivered commits. Read-only for the checkout.
+
+    Commits already contained in the owner's HEAD are skipped. One remaining commit that descends
+    from HEAD is the base itself; otherwise each one is merged (no fast-forward, no hooks) onto
+    HEAD with merge-tree/commit-tree, and the result is kept in refs/fabrica/base/<label>-<digest>.
+    Neither the index, the working tree nor any branch of the owner moves. A conflict raises
+    DependencyConflict with the conflicting paths and nothing is written.
+    """
+    if type(label) is not str or not re.fullmatch(r'[0-9a-f]{8}', label):
+        raise ContractError('unsafe base label')
+    head = _sha(repo, 'HEAD')
+    pending = []
+    for commit in commits:
+        sha = _sha(repo, commit)
+        if sha not in pending and not _is_ancestor(repo, sha, head):
+            pending.append(sha)
+    if not pending:
+        return {'base_commit': head, 'head': head, 'ref': None, 'merged': []}
+    if len(pending) == 1 and _is_ancestor(repo, head, pending[0]):
+        return {'base_commit': pending[0], 'head': head, 'ref': None, 'merged': []}
+    current, merged = head, []
+    for sha in pending:
+        if _is_ancestor(repo, sha, current):
+            continue
+        done = _git(repo, *NO_HOOKS, 'merge-tree', '--write-tree', '--name-only', '--no-messages',
+                    current, sha, ok=(0, 1))
+        lines = done.stdout.splitlines()
+        if done.returncode == 1:
+            paths = sorted({line for line in lines[1:] if line.strip()})
+            raise DependencyConflict('dependency deliveries conflict: ' + ', '.join(paths)[:300], paths, sha)
+        stamp = max(int(_git(repo, 'show', '-s', '--format=%ct', c).stdout.strip()) for c in (current, sha))
+        env = dict(os.environ, GIT_AUTHOR_NAME='fabrica', GIT_AUTHOR_EMAIL='fabrica@fabrica.local',
+                   GIT_COMMITTER_NAME='fabrica', GIT_COMMITTER_EMAIL='fabrica@fabrica.local',
+                   GIT_AUTHOR_DATE='%d +0000' % stamp, GIT_COMMITTER_DATE='%d +0000' % stamp)
+        made = subprocess.run(['git', *NO_HOOKS, 'commit-tree', lines[0].strip(), '-p', current, '-p', sha,
+                               '-m', 'fabrica: integra entrega de dependencia %s' % sha[:12]],
+                              cwd=str(repo), capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', timeout=120, env=env)
+        if made.returncode != 0:
+            raise ContractError('git commit-tree failed: ' + made.stderr.strip()[:300])
+        current = made.stdout.strip()
+        merged.append(sha)
+    digest = hashlib.sha256(' '.join([head] + pending).encode()).hexdigest()[:12]
+    ref = BASE_REFS + label + '-' + digest
+    _git(repo, *NO_HOOKS, 'update-ref', ref, current)
+    return {'base_commit': current, 'head': head, 'ref': ref, 'merged': merged}
 
 
 def dirty(path):

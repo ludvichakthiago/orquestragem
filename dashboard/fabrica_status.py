@@ -1,9 +1,9 @@
 """Leitura somente consultiva da fabrica para o painel. Sem tokens, segredos, textos de tarefa ou ids de pedido."""
 try:
-    from . import (resource_policy, task_metrics, budget, incidents, quality_gate, roles)
+    from . import (resource_policy, task_metrics, budget, incidents, quality_gate, roles, painel_acoes)
     from .contracts import ContractError
 except ImportError:
-    import resource_policy, task_metrics, budget, incidents, quality_gate, roles
+    import resource_policy, task_metrics, budget, incidents, quality_gate, roles, painel_acoes
     from contracts import ContractError
 
 MAX_TASKS = 60
@@ -29,6 +29,7 @@ def _tasks(store, project_id):
     items = [e['data'] for e in catalog.values()
              if e['kind'] == 'Task' and e['data'].get('project_id') == project_id]
     items.sort(key=lambda t: t['id'])
+    by_id = {t['id']: t for t in items}
     groups = {name: [] for name in GROUPS}
     counts = {name: 0 for name in GROUPS}
     for task in items:
@@ -41,11 +42,47 @@ def _tasks(store, project_id):
                                          'role': roles.role_of(task),
                                          'state': task['state'], 'attempts_used': budget_['used_attempts'],
                                          'attempts_max': budget_['max_attempts'],
+                                         'delivery': task['delivery_decision'],
                                          'deps': [short(d['task_id']) for d in task.get('dependencies') or []
                                                   if isinstance(d, dict) and d.get('task_id')],
+                                         'waiting_on': painel_acoes.waiting_on(task, by_id),
                                          'parent': short(task['parent_task_id']) if task.get('parent_task_id')
                                          else None})
     return groups, counts, [t['id'] for t in items]
+
+
+OWNER_DECISIONS = ('aprovar', 'reabrir')  # 'cancelar' alone is always possible on a ready task: not a wait
+
+
+def _awaiting_owner(store, project_id):
+    """Tasks where the factory waits on the owner: painel_acoes.allowed offers 'aprovar' or 'reabrir'.
+
+    Read only; the server re-checks everything again at /pedir and at /confirmar."""
+    out = []
+    with store.transaction() as conn:
+        catalog = store.catalog(conn)
+        tasks = sorted((e['data'] for e in catalog.values()
+                        if e['kind'] == 'Task' and e['data'].get('project_id') == project_id
+                        and e['data']['state'] in ('blocked', 'completed')), key=lambda t: t['id'])
+        for task in tasks:
+            if task['state'] == 'completed' and task['delivery_decision'] != 'pending':
+                continue
+            verdict = (painel_acoes.verdict_of(store, catalog, project_id, task, conn)
+                       if task['state'] == 'blocked' else {})
+            actions = [a for a in painel_acoes.allowed(store, catalog, task, verdict, conn) if a in OWNER_DECISIONS]
+            if not actions:
+                continue
+            if task['state'] == 'completed':
+                why = 'entrega'      # accepted by the gate, delivery waits for the owner's approval
+            elif 'aprovar' in actions:
+                why = 'reavaliar'    # blocked, the gate would accept if re-evaluated now
+            else:
+                why = 'tentativas'   # blocked with the retry budget exhausted
+            out.append({'id': short(task['id']), 'kind': task['kind'], 'role': roles.role_of(task),
+                        'state': task['state'], 'actions': actions, 'why': why})
+            if len(out) >= MAX_TASKS:
+                break
+    return out
 
 
 def _capacity(store, project_id):
@@ -144,6 +181,7 @@ def snapshot(store, project_id):
         'incidents': guarded('incidents', lambda: _incidents(store, project_id), []),
         'rules': guarded('rules', lambda: _rules(store, project_id), None),
         'verdicts': guarded('verdicts', lambda: _verdicts(store, project_id, groups), {}),
+        'awaiting_owner': guarded('awaiting_owner', lambda: _awaiting_owner(store, project_id), []),
     }
     result['unavailable'] = unavailable
     return result

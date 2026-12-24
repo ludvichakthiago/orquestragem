@@ -16,7 +16,7 @@ except ImportError:
 
 MAX_BYTES = 64 * 1024
 _NAME = re.compile(r'[a-z][a-z0-9_-]{0,31}\Z')
-_FIELDS = {'argv', 'kind', 'timeout'}
+_FIELDS = {'argv', 'kind', 'timeout', 'jobs'}
 
 
 def default_path():
@@ -38,14 +38,17 @@ def _pairs(pairs):
 
 def _profile(raw):
     if type(raw) is not dict or set(raw) - _FIELDS or not {'argv', 'kind'} <= set(raw):
-        raise ContractError('profile must have argv, kind and optional timeout only')
+        raise ContractError('profile must have argv, kind and optional timeout and jobs only')
     if raw['kind'] not in gate_checks.CHECK_KINDS:
         raise ContractError('invalid profile kind')
     timeout = raw.get('timeout', 300)
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         raise ContractError('timeout must be an integer from 1 to 3600')
+    jobs = raw.get('jobs', 1)  # >1: unittest discover pelo runner do dono em processos paralelos
+    if type(jobs) is not int or not 1 <= jobs <= gate_checks.MAX_JOBS:
+        raise ContractError('jobs must be an integer from 1 to %d' % gate_checks.MAX_JOBS)
     argv, _ = gate_checks._clean_argv(raw['argv'])
-    return {'argv': list(argv), 'kind': raw['kind'], 'timeout': timeout}
+    return {'argv': list(argv), 'kind': raw['kind'], 'timeout': timeout, 'jobs': jobs}
 
 
 def load(path=None):
@@ -82,7 +85,7 @@ def get(project, profile, path=None):
     found = load(path).get(project, {}).get(profile) if type(project) is str and type(profile) is str else None
     if not found:
         raise ContractError('unknown profile')
-    return {'argv': list(found['argv']), 'kind': found['kind'], 'timeout': found['timeout']}
+    return {'argv': list(found['argv']), 'kind': found['kind'], 'timeout': found['timeout'], 'jobs': found['jobs']}
 
 
 def write_default(path=None):
@@ -104,7 +107,8 @@ def write_default(path=None):
 def run_profile(store, attempt_id, project, profile, worktree_path, criterion_ids, *, path=None):
     chosen = get(project, profile, path)
     return gate_checks.run_check(store, attempt_id, chosen['argv'], worktree_path, kind=chosen['kind'],
-                                 criterion_ids=criterion_ids, timeout=chosen['timeout'], allow_inline=False)
+                                 criterion_ids=criterion_ids, timeout=chosen['timeout'], allow_inline=False,
+                                 jobs=chosen['jobs'])
 
 
 def run_artifacts(store, attempt_id, project, profile, worktree_path, criterion_ids, paths, *, path=None):

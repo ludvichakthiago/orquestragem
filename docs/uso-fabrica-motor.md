@@ -17,23 +17,55 @@ Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
 |---|---|
 | `plan` | lista tarefas prontas, em espera e a capacidade |
 | `usage` | mostra VRAM, RAM e tokens reservados |
-| `create` | cria uma tarefa pronta com requisitos e criterios (cada criterio exige tipos de evidencia); `--role` define o papel (padrao `dev`); `--artifact 'ID\|descricao\|arquivos'` cria um criterio `artifact` (arquivos que o commit entregue precisa conter; o motor tambem deriva um quando o pedido nomeia um arquivo novo) |
+| `create` | cria uma tarefa pronta com requisitos e criterios (cada criterio exige tipos de evidencia); `--role` define o papel (padrao `dev`); `--artifact 'ID\|descricao\|arquivos'` cria um criterio `artifact` (arquivos que o commit entregue precisa conter; o motor tambem deriva um quando o pedido nomeia um arquivo novo); `--depends-on ID[:completed\|approved]` (repita) faz a tarefa esperar outra (veja Tarefas dependentes) |
 | `route` | consulta qual modelo ou agente executa um papel (somente leitura) |
 | `admit` | reserva a vaga de uma tarefa pronta |
 | `gpu-release` | o gestor descarrega o proprio modelo (`keep_alive=0`) para liberar a GPU ao coder local; recusa qualquer outro modelo |
 | `dispatch` | o motor entrega a tarefa admitida ao executor do papel: local (Ollama devolve blocos SEARCH/REPLACE que o motor aplica e converte em diff conferido, commit, report, snapshot e check) ou externo (brief ao lado do worktree e evento no outbox); `--once` e `--pending` |
+| `status` | estado inequivoco de uma tarefa (`--task` com id completo ou prefixo de 8+): `running` com fase e desde quando, `delivered_awaiting_review`, `completed`, `blocked`, `repair`, `waiting_retry`, `awaiting_external`, `admitted`, `ready` ou `stalled`; veredito atual do gate, resultado do ultimo dispatch destacado e tentativas usadas/max do motor |
 | `open` | abre o Attempt da tarefa admitida |
 | `worktree` | cria o worktree isolado do Attempt |
 | `confirm` | confirma o despacho com as referencias do provedor |
 | `report` | marca o Attempt como reportado; nao conclui nada |
 | `snapshot` | registra o entregavel commitado do worktree |
-| `check` | roda um perfil de teste definido pelo dono; com criterio `artifact` ou `--require-path` confere os arquivos no commit e roda cada arquivo de teste sozinho (falha se faltar ou se 0 testes rodarem); perfis unittest rodam pelo runner do dono (`dashboard/runner_testes_dono.py`), que conta os testes pelo TestResult e grava um marcador com nonce fora do worktree; pytest ainda conta pelo texto |
+| `check` | roda um perfil de teste definido pelo dono; com criterio `artifact` ou `--require-path` confere os arquivos no commit e roda cada arquivo de teste sozinho (falha se faltar ou se 0 testes rodarem) ANTES da suite: se esse check reprovar a suite nao roda (`result` `skipped`, `overall` `fail`), o gate decide `repair` e o reparo recebe a saida do teste; perfis unittest rodam pelo runner do dono (`dashboard/runner_testes_dono.py`), que conta os testes pelo TestResult e grava um marcador com nonce fora do worktree; pytest ainda conta pelo texto |
 | `review` | revisao independente, feita por outro agente registrado |
 | `gate-eval` | veredito do gate, somente leitura |
 | `gate-apply` | aplica o veredito: conclui, repara ou escala |
 | `handoff` | troca o executor se houver sinal de cota ou lease expirada |
 
-Ordem do gestor: create, plan, admit, dispatch; depois review (outro agente) e gate-apply. O executor externo segue o brief: trabalho e commit no worktree, report, snapshot, check. A ordem manual (open, worktree, confirm, report, snapshot, check) continua para depuracao.
+Ordem do gestor: create, plan, admit, dispatch, status (a cada poucos minutos enquanto `running`); depois review (outro agente) e gate-apply. O executor externo segue o brief: trabalho e commit no worktree, report, snapshot, check. A ordem manual (open, worktree, confirm, report, snapshot, check) continua para depuracao.
+
+## Dispatch sem bloquear o gestor
+
+Um dispatch real leva ~15 min (coder ou claude e o check da suite), e a ferramenta de terminal do Hermes desiste aos 600 s. Por isso o `dispatch` do CLI nunca espera o fim:
+
+- Padrao `--wait 240`: o painel roda o dispatch numa thread do proprio processo (mesmo `_lock` da tarefa, mesma admissao, mesmo bastao da GPU, mesma idempotencia) e responde em no maximo 240 s. Se terminou, vem o JSON completo de sempre; senao vem `decision` `running` com o status da tarefa. `--wait N` aceita 0 a 540; `--detach` e `--wait 0`. `--block` (so depuracao) mantem o modo antigo, sincrono.
+- O trabalho nao depende do cliente: fechar a conexao ou estourar o tempo do terminal nao aborta o dispatch, nem no modo `--block` (o handler do painel segue ate o fim). Nao ha servico novo nem fila: o estado vem do Store (Task, Attempts, gate, `dispatch_waits`, `dispatch_repairs`) e a fase atual de um registro em memoria que so existe enquanto o dispatch roda.
+- Fases: `preparo` (readmissao, route, preflight, capacidade, open), `executor` (coder local ou claude), `entrega` (report e snapshot do commit do motor) e `check` (perfil do dono).
+- O gestor dispara uma vez, consulta `status --task ID` a cada poucos minutos e nunca conta tentativas por conta propria: usa `attempts.used`/`attempts.max` do motor. `running`, `already_dispatched` e um terminal que estourou o tempo nao gastam tentativa.
+- Um segundo `dispatch` da mesma tarefa enquanto o primeiro roda volta na hora com `already_dispatched`, `in_progress: true` e uma `message` como `attempt 1 ja em andamento desde ..., fase check desde ...; este pedido nao abriu outro Attempt nem gastou tentativa; tentativas usadas 1/2 (numero do motor). Consulte: ... status --task ID`. Com o Attempt ja entregue a mensagem diz que ele aguarda revisao independente e gate-apply.
+- Checks de suite: trava por Attempt e semaforo global no painel (`dashboard/controle.py`, no maximo 1 suite por vez). Um segundo `check` do mesmo Attempt devolve `decision` `check_in_progress` com `since` e a mensagem "check do attempt N ja em andamento desde X"; um `check` avulso com outra suite rodando devolve `check_busy` com o Attempt que ocupa a vaga. Nenhum dos dois inicia suite. O check do proprio dispatch pede `queue` e espera a vaga (ate 1800 s). O gestor nunca roda `unittest` direto nem relanca `check`.
+- `stalled`: Attempt aberto sem dispatch ativo neste painel (o painel reiniciou no meio do trabalho). O gestor informa o dono e nao abre outro Attempt.
+- O resultado do ultimo dispatch destacado fica em `last_dispatch` do `status` (memoria do painel; some ao reiniciar, e o Store continua sendo a verdade).
+
+## Tarefas dependentes
+
+O gestor cria primeiro a tarefa base, guarda o `task_id` completo do JSON e cria a dependente com `--depends-on`:
+
+```text
+python -I -B scripts/fabrica.py create --requirement 'Criar o modulo X' --criterion 'c1|Suite passa|test'
+python -I -B scripts/fabrica.py create --requirement 'Usar o modulo X no painel' --criterion 'c1|Suite passa|test' --depends-on TASK_ID_DA_BASE
+```
+
+- Condicao `completed` (padrao): a base precisa estar concluida pelo gate e, se for implementacao ou manutencao, com a entrega aprovada pelo dono (`delivery_decision` `approved`); base `analysis` libera so com o gate. `approved` exige entrega aprovada e e recusada para base `analysis`.
+- Ate 16 dependencias, sem repetir; cada uma e o `task_id` completo (UUID) de uma tarefa existente do mesmo projeto, nao cancelada nem falha. Autodependencia, id desconhecido, condicao invalida e ciclo sao recusados com `{"error": ...}` e nada e gravado. O JSON do `create` devolve `dependencies`.
+- As dependencias sao definidas so no `create`: depois dele a tarefa sai de `draft` e a definicao fica congelada. Para mudar, cancele e crie de novo.
+- Enquanto a base nao libera, `plan` lista a dependente em `waiting` (com os ids que faltam), `admit` recusa e `dispatch` devolve `not_admitted` sem abrir Attempt. O cartao Fabrica mostra as dependencias (`deps`).
+- Base do worktree da dependente: o motor parte do HEAD do dono e acrescenta a entrega de cada dependencia de implementacao ou manutencao, o commit do subject aceito pelo gate (o mesmo que a aprovacao do dono aprovou). Commit ja contido no HEAD e ignorado. Uma dependencia cujo commit descende do HEAD vira a propria base. Com varias dependencias, ou quando o HEAD andou, o motor cria um commit de integracao (merge sem fast-forward, sem hooks, via `merge-tree`/`commit-tree`) e o guarda em `refs/fabrica/base/<task8>-<hash>`. Dependencia `analysis` nao tem commit e nao muda a base. Tarefa sem dependencias continua no HEAD do dono.
+- A base usada fica no meta do Attempt (`a<N>.json`: `base_commit`, `base_ref`, `dependencies`) e no JSON do `dispatch` (`base`). O snapshot, o diff, o `check` e o gate medem so o trabalho da dependente relativo a essa base. O que veio das dependencias nao entra no conjunto da dependente.
+- Conflito entre as entregas: `dispatch` devolve `wait` com `code` `dependency_conflict`, `escalate: true` e os arquivos em `conflicts`. Nenhum Attempt e aberto, nenhuma tentativa e gasta e a tarefa volta a `ready`. O dono decide como resolver. `worktree` manual recusa pelo mesmo motivo.
+- O checkout do dono nunca e alterado: nem branch, nem indice, nem arquivos. Integrar as entregas aprovadas no branch do dono continua decisao dele.
 
 ## Decisoes do gate
 

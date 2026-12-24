@@ -44,6 +44,30 @@ _SECRET = re.compile(
     r'|(?i:bearer)\s+[A-Za-z0-9._~+/=\-]{8,}'
     r'|(?i:[\w.-]*(?:token|passw(?:or)?d|secret|api[_-]?key|private[_-]?key|authorization|credential)[\w.-]*)'
     r'\s*[=:]\s*\S+', re.S)
+# Mesma regra, mas a alternativa "chave=valor" so tenta no inicio de uma sequencia [\w.-]. Sem isso o
+# re.sub tenta cada posicao de uma sequencia longa sem '=' e volta a sequencia inteira: O(n^2), ~5 s em
+# 32 KiB de saida. Se a chave casasse no meio da sequencia, casaria tambem no inicio (o prefixo [\w.-]*
+# absorve), entao so o inicio importa; o fim de um casamento anterior tambem e inicio (ver _mask).
+_SECRET_FAST = re.compile(_SECRET.pattern.replace(r'|(?i:[\w.-]*(?:token', r'|(?<![\w.-])(?i:[\w.-]*(?:token'),
+                          re.S)
+if _SECRET_FAST.pattern == _SECRET.pattern:  # a regra mudou e o ancoramento nao foi aplicado
+    raise RuntimeError('gate_checks: _SECRET_FAST desatualizado')
+
+
+def _mask(text):
+    """Equivale a _SECRET.sub('[REDACTED]', text) em tempo linear."""
+    out, pos, n = [], 0, len(text)
+    while pos < n:
+        m = _SECRET.match(text, pos) if pos else None  # logo apos um casamento: regra completa, uma vez
+        if m is None:
+            m = _SECRET_FAST.search(text, pos)
+        if m is None:
+            break
+        out.append(text[pos:m.start()])
+        out.append('[REDACTED]')
+        pos = m.end()
+    out.append(text[pos:])
+    return ''.join(out)
 
 
 def _now():
@@ -56,7 +80,7 @@ def _digest(data):
 
 def redact(value):
     """Mask secret-looking values, then keep only the final 8 KiB."""
-    masked = _SECRET.sub('[REDACTED]', value[-4 * OUTPUT_LIMIT:])
+    masked = _mask(value[-4 * OUTPUT_LIMIT:])
     data = masked.encode('utf-8', 'replace')[-OUTPUT_LIMIT:]
     return data.decode('utf-8', 'ignore')
 
@@ -242,6 +266,7 @@ def _execute(real, cwd, timeout, extra_env=None):
 # Perfis pytest e scripts comuns continuam valendo so pelo codigo de saida (limite documentado).
 RUNNER = Path(__file__).resolve().parent / 'runner_testes_dono.py'  # fora do padrao test*.py: o discover nunca o importa
 NONCE_ENV, OUT_ENV = 'ORQ_DONO_NONCE', 'ORQ_DONO_OUT'  # as do runner_testes_dono
+MAX_JOBS = 32  # o mesmo limite do --jobs do runner_testes_dono
 _UNITTEST_FLAGS = frozenset({'-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-b', '--buffer',
                              '-c', '--catch', '--locals', '--durations'})
 _DISCOVER_OPTS = {'-s': 'start', '--start-directory': 'start', '-p': 'pattern', '--pattern': 'pattern',
@@ -290,12 +315,16 @@ def unittest_spec(argv):
     return spec
 
 
-def _runner_args(spec):
+def _runner_args(spec, jobs=1, timeout=None):
     args = ['--start', spec['start'], '--pattern', spec['pattern']]
     if spec.get('top'):
         args += ['--top', spec['top']]
     for name in spec.get('names') or ():
         args += ['--name', name]
+    if jobs > 1 and not spec.get('names'):  # so o discover reparte; nomes explicitos rodam num processo
+        args += ['--jobs', str(jobs)]
+        if timeout:  # o motor so mata o pai no timeout; o pai mata os filhos um pouco antes
+            args += ['--deadline', str(max(1, int(timeout) - 10))]
     return args
 
 
@@ -317,7 +346,7 @@ def _read_marker(path, nonce):
     return {k: data[k] for k in keys}, ''
 
 
-def run_owned_tests(python, spec, cwd, timeout):
+def run_owned_tests(python, spec, cwd, timeout, jobs=1):
     """Roda unittest pelo runner do dono. (codigo, texto, ms, contagem ou None, motivo)."""
     scratch = Path(tempfile.mkdtemp(prefix='orq-dono-'))
     try:
@@ -327,7 +356,7 @@ def run_owned_tests(python, spec, cwd, timeout):
         except ValueError:
             pass
         out, nonce = scratch / ('r-%s.json' % secrets.token_hex(8)), secrets.token_hex(32)
-        real = [python, '-I', '-B', str(RUNNER), *_runner_args(spec)]
+        real = [python, '-I', '-B', str(RUNNER), *_runner_args(spec, jobs, timeout)]
         code, text, duration = _execute(real, str(cwd), timeout, {NONCE_ENV: nonce, OUT_ENV: str(out)})
         counts, why = _read_marker(out, nonce)
     finally:
@@ -373,7 +402,7 @@ def _write(store, attempt_id, expected_deliverable, make_aux, make_evidence, tex
 
 
 def run_check(store, attempt_id, argv, cwd, *, kind, criterion_ids, timeout=300, allow_inline=False,
-              conn=None):
+              conn=None, jobs=1):
     """Run one allowlisted command (no shell, minimal env) and record Evidence for the deliverable.
 
     Idempotency: the Evidence id is uuid5(attempt, argv, deliverable digest, kind, result, output
@@ -384,6 +413,8 @@ def run_check(store, attempt_id, argv, cwd, *, kind, criterion_ids, timeout=300,
         raise ContractError('check kind must be test, build or security')
     if type(timeout) not in (int, float) or isinstance(timeout, bool) or timeout <= 0:
         raise ContractError('timeout must be positive')
+    if type(jobs) is not int or not 1 <= jobs <= MAX_JOBS:
+        raise ContractError('jobs must be an integer from 1 to %d' % MAX_JOBS)
     command, real = _clean_argv(argv, allow_inline)
     spec = unittest_spec(command)  # unittest: resultado pelo runner do dono, nunca pelo texto
     if not isinstance(cwd, (str, Path)) or not Path(cwd).is_dir():
@@ -396,7 +427,7 @@ def run_check(store, attempt_id, argv, cwd, *, kind, criterion_ids, timeout=300,
         code, text, duration = _execute(real, str(cwd), timeout)
         ok = code == 0
     else:
-        code, text, duration, counts, why = run_owned_tests(real[0], spec, cwd, timeout)
+        code, text, duration, counts, why = run_owned_tests(real[0], spec, cwd, timeout, jobs)
         ok, line = owned_verdict(code, counts, why)
         text = redact(text + ('\n' if text else '') + line)
     if worktrees.head(cwd) != deliverable['commit'] or _tracked_changes(cwd):

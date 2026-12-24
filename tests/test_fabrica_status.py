@@ -75,6 +75,7 @@ class FabricaStatusTests(unittest.TestCase):
         self.assertEqual(s['counts'], {'ready': 0, 'running': 0, 'completed': 0, 'escalated': 0})
         self.assertEqual(s['incidents'], [])
         self.assertEqual(s['unavailable'], [])
+        self.assertEqual(s['awaiting_owner'], [])
 
     def test_ready_task_with_short_id_and_attempts(self):
         tid = self.new_task('proja')
@@ -83,6 +84,14 @@ class FabricaStatusTests(unittest.TestCase):
         self.assertEqual(t['kind'], 'implementation')
         self.assertEqual((t['attempts_used'], t['attempts_max'] > 0), (0, True))
         self.assertNotIn('full_id', t)
+        self.assertEqual((t['delivery'], t['waiting_on']), ('pending', []))
+
+    def test_ready_dependent_lists_what_its_dependency_lacks(self):
+        dep = self.new_task('proja')
+        tid = self.new_task('proja', dependencies=[{'task_id': dep, 'condition': 'approved'}])
+        t = next(x for x in self.snap()['tasks']['ready'] if x['id'] == tid[:8])
+        self.assertEqual(t['waiting_on'], [{'task': dep[:8], 'missing': 'gate'}])
+        self.assertEqual(self.snap('projb')['awaiting_owner'], [])
 
     def test_running_task_group(self):
         self.running_attempt('proja')

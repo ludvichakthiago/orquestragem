@@ -106,7 +106,7 @@ class Ollama:
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = True
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()  # shutdown rapido
         self.port = self.server.server_address[1]
 
     def close(self):
@@ -359,7 +359,9 @@ class DispatcherTests(DispatchBase):
         self.assertEqual(first.args[0]['action'], 'dispatch')
         self.assertEqual((first.args[0]['task_id'], first.args[0]['mechanical'], first.args[0]['context_files']),
                          ('t1', True, ['m.py']))
-        self.assertEqual(first.kwargs['timeout'], 2400)
+        # o padrao espera no maximo DISPATCH_WAIT s: a ferramenta do Hermes desiste aos 600 s
+        self.assertEqual((first.args[0]['wait'], first.kwargs['timeout']),
+                         (fabrica.DISPATCH_WAIT, fabrica.DISPATCH_WAIT + 60))
         self.assertEqual([c.args[0]['action'] for c in call.call_args_list[1:]], ['dispatch_once', 'dispatch_pending'])
 
 
@@ -1546,7 +1548,7 @@ class CoderComparativeRoundTests(DispatchBase):
         made = self.artifact_task()
         out = self.call('dispatch', task_id=made['task_id'], mechanical=True, context_files=['m.py'])
         self.assertEqual(out['decision'], 'reported', out)
-        self.assertEqual((out['check']['test_result'], out['check']['result']), ('pass', 'fail'), out['check'])
+        self.assertEqual((out['check']['test_result'], out['check']['result']), ('skipped', 'fail'), out['check'])
         self.assertEqual(out['check']['artifact']['paths'], ['tests/test_novo.py'])
         prompt = self.ollama.chats[0]['messages'][1]['content']
         self.assertIn('Arquivos que a entrega PRECISA conter', prompt)
@@ -1564,7 +1566,7 @@ class CoderComparativeRoundTests(DispatchBase):
         self.ollama.reply = EDIT + edit('tests/test_novo.py', '', 'import unittest\n')
         made = self.artifact_task()
         out = self.call('dispatch', task_id=made['task_id'], mechanical=True, context_files=['m.py'])
-        self.assertEqual((out['check']['test_result'], out['check']['result']), ('pass', 'fail'), out['check'])
+        self.assertEqual((out['check']['test_result'], out['check']['result']), ('skipped', 'fail'), out['check'])
         text = panel.gate_checks.get_output_text(self.store, self.store.get(out['check']['artifact']['id'])['output_ref'])
         self.assertIn('FALHA: tests/test_novo.py rodado sozinho', text)
         self.assertIn('0 testes rodaram', text)
@@ -1591,7 +1593,7 @@ class CoderComparativeRoundTests(DispatchBase):
         self.ollama.reply = EDIT
         out = self.call('dispatch', task_id=self.task()['task_id'], mechanical=True, context_files=['m.py'],
                         require_paths=['docs/novo.md'])
-        self.assertEqual((out['check']['test_result'], out['check']['result']), ('pass', 'fail'), out['check'])
+        self.assertEqual((out['check']['test_result'], out['check']['result']), ('skipped', 'fail'), out['check'])
         self.assertEqual(out['check']['artifact']['criterion_ids'], ['c1'])
         good = self.call('gate_check', attempt_id=out['attempt_id'], profile='tests', criterion_ids=['c1'],
                          require_paths=['m.py'])

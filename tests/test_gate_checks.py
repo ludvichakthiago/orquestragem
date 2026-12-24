@@ -204,5 +204,34 @@ class GateChecksTests(unittest.TestCase):
         self.assertEqual(again['id'], ev['id'])
 
 
+class MaskEquivalenceTests(unittest.TestCase):
+    """_mask (linear) deve dar exatamente o mesmo resultado que _SECRET.sub (regra original)."""
+
+    PIECES = ['token', 'TOKEN', 'passwd', 'password', 'secret', 'api_key', 'api-key', 'apikey', 'private_key',
+              'authorization', 'credential', 'bearer ', 'Bearer\t', 'ghp_', 'gho_', 'github_pat_', 'sk-',
+              'xoxb-', 'AKIA', '-----BEGIN RSA PRIVATE KEY-----', '-----END RSA PRIVATE KEY-----', '=', ':',
+              ' ', '\n', '.', '-', '_', 'x', 'X', '9', 'abcdefgh', '12345678', 'é', '/', '+', '~', '"', ';']
+
+    def test_random_texts_match_the_original_rule(self):
+        import random
+        rnd = random.Random(20261224)
+        for _ in range(4000):
+            text = ''.join(rnd.choice(self.PIECES) for _ in range(rnd.randint(0, 24)))
+            self.assertEqual(gc._mask(text), gc._SECRET.sub('[REDACTED]', text), repr(text))
+
+    def test_known_cases(self):
+        for text in ('sk-abcdefgh.token=foo', 'xtoken=abc', 'a.b-c_password: hunter2 tail', 'ghp_abcdefghétoken=1',
+                     '-----BEGIN RSA PRIVATE KEY-----\nzzz', 'Bearer abcdefgh.secret=2', 'x' * 500 + 'token=v'):
+            self.assertEqual(gc._mask(text), gc._SECRET.sub('[REDACTED]', text), repr(text))
+
+    def test_long_output_is_linear(self):
+        import time
+        text = ('x' * 20000 + '\n') * 1 + 'y.' * 6000
+        start = time.perf_counter()
+        masked = gc._mask(text)
+        self.assertLess(time.perf_counter() - start, 1.0)
+        self.assertEqual(masked, text)
+
+
 if __name__ == '__main__':
     unittest.main()
