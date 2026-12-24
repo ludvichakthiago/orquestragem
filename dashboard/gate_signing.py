@@ -56,8 +56,15 @@ def reset_cache():
         _cache.clear()
 
 
+# Extensions covered by the signature (absent on old evidence, so old signatures still verify).
+SIGNED_EXTENSIONS = ('fabrica:reviewer_family',)
+
+
 def sign(evidence, key=None):
     body = {k: v for k, v in evidence.items() if k != 'extensions'}
+    covered = {k: v for k, v in (evidence.get('extensions') or {}).items() if k in SIGNED_EXTENSIONS}
+    if covered:
+        body['extensions'] = covered
     data = json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
     return hmac.new(key or default_key(), DOMAIN + data, hashlib.sha256).hexdigest()
 

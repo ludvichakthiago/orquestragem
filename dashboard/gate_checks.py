@@ -20,8 +20,9 @@ from uuid import UUID, uuid5
 try:
     from .contracts import ContractError, same_actor
     from .contract_store import atomic_operation
-    from . import worktrees, gate_signing
+    from . import worktrees, gate_signing, roles
 except ImportError:
+    import roles
     from contracts import ContractError, same_actor
     from contract_store import atomic_operation
     import worktrees
@@ -293,8 +294,12 @@ def _write_own(store, attempt_id, deliverable, make_aux, make_evidence, text):
 
 
 def record_review(store, attempt_id, reviewer_id, result, criterion_ids, notes, *, kind='review',
-                  conn=None):
-    """Record an independent attestation (review, report or acceptance) of the current deliverable."""
+                  reviewer_family=None, conn=None):
+    """Record an independent attestation (review, report or acceptance) of the current deliverable.
+
+    reviewer_family must come from the agent registry (set by the owner), never from the caller's
+    name; it is stored in a signed extension so the gate can apply the role's family rule.
+    """
     if kind not in ('review', 'report', 'acceptance'):
         raise ContractError('attestation kind must be review, report or acceptance')
     if result not in ('pass', 'fail'):
@@ -307,13 +312,18 @@ def record_review(store, attempt_id, reviewer_id, result, criterion_ids, notes, 
     if conn is None:
         with store.transaction() as own:
             return record_review(store, attempt_id, reviewer_id, result, criterion_ids, notes, kind=kind,
-                                 conn=own)
+                                 reviewer_family=reviewer_family, conn=own)
     attempt = _attempt(store, conn, attempt_id)
     deliverable = current_deliverable(store, attempt_id, conn)
     if same_actor(reviewer_id, deliverable['author_id']):
         raise ContractError('self review forbidden: reviewer authored the deliverable')
     if same_actor(reviewer_id, attempt['executor']['agent']):
         raise ContractError('self review forbidden: reviewer is the executing agent')
+    task = store.get(attempt['task_id'], conn)
+    roles.check_family(reviewer_family)
+    ok, why = roles.review_allowed(roles.role_of(task), roles.executor_family(attempt), reviewer_family)
+    if not ok:
+        raise ContractError(why)
     notes_digest = _digest(text.encode('utf-8'))
 
     def make_aux(att, deliv):
@@ -322,8 +332,13 @@ def record_review(store, attempt_id, reviewer_id, result, criterion_ids, notes, 
                          notes_digest, REVIEW_VALIDATOR['id'], len(text.encode('utf-8')))
 
     def make_evidence(att, deliv, aux):
-        key = json.dumps([kind, reviewer_id, deliv['digest']['value'], result, sorted(criterion_ids), notes_digest['value']])
+        parts = [kind, reviewer_id, deliv['digest']['value'], result, sorted(criterion_ids), notes_digest['value']]
+        if reviewer_family is not None:
+            parts.append(reviewer_family)
+        key = json.dumps(parts)
         ev = _evidence_base(att, deliv, aux, kind, criterion_ids, result, str(uuid5(UUID(attempt_id), 'review:' + key)))
         ev.update(validator=dict(REVIEW_VALIDATOR), reviewer_id=reviewer_id)
+        if reviewer_family is not None:
+            ev['extensions'] = {roles.REVIEWER_FAMILY_KEY: reviewer_family}
         return ev
     return _write(store, attempt_id, deliverable, make_aux, make_evidence, text, conn=conn)

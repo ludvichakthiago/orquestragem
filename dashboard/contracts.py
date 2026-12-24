@@ -10,6 +10,9 @@ import re
 from uuid import UUID
 
 
+TASK_ROLES = ('gestor', 'dev', 'security', 'ux', 'revisor')  # mirrors roles.ROLES
+
+
 class ContractError(ValueError):
     pass
 
@@ -77,7 +80,7 @@ def digest(v):
 
 
 FIELDS = {
- 'Task': ('kind requirements acceptance_criteria dependencies state delivery_decision policy_ref retry_budget revision', 'blocked_reason delivery_approval_ref parent_task_id'),
+ 'Task': ('kind requirements acceptance_criteria dependencies state delivery_decision policy_ref retry_budget revision', 'blocked_reason delivery_approval_ref parent_task_id role'),
  'Attempt': ('task_id number executor state fencing_token idempotency_key input_digest provider_refs revision', 'lease_expires_at heartbeat_at checkpoint_ref result_ref failure'),
  'Artifact': ('task_id attempt_id kind location digest author_id', 'commit base_commit worktree_ref size_bytes'),
  'Evidence': ('task_id attempt_id artifact_refs criterion_ids kind validator result checked_at output_ref', 'command exit_code duration_ms reviewer_id'),
@@ -113,6 +116,8 @@ def validate(kind, data, catalog=None):
             digest(d[field])
     if kind == 'Task':
         require(d['kind'] in ('analysis', 'implementation', 'maintenance'), 'invalid task kind')
+        if 'role' in d:  # optional: tasks stored before roles existed read as 'dev'
+            require(d['role'] in TASK_ROLES, 'invalid task role')
         require(d['state'] in ('draft','ready','running','validating','completed','blocked','failed','cancelled'), 'invalid task state')
         choices = ('not_applicable',) if d['kind'] == 'analysis' else ('pending','approved','rejected')
         require(d['delivery_decision'] in choices, 'invalid delivery decision')

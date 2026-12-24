@@ -13,10 +13,12 @@ try:
     from .contracts import ContractError
     from . import attempt_dispatch as dispatch
     from . import attempt_leases as leases
+    from . import roles
 except ImportError:
     from contracts import ContractError
     import attempt_dispatch as dispatch
     import attempt_leases as leases
+    import roles
 
 DEFAULT_COOLDOWN = timedelta(hours=1)
 
@@ -174,9 +176,13 @@ def handoff_if_needed(store, project_id, task_id, *, chain, request_id, input_di
     verdict = evaluate(store, project_id, task_id, now=now, signal_text=signal_text)
     if verdict['action'] != 'replace':
         return {'action': verdict['action'], 'attempt': None, 'reason': verdict['reason']}
-    _, current = _state(store, project_id, task_id, now)
+    task, current = _state(store, project_id, task_id, now)
     skip = (current['executor']['agent'], current['executor']['model'])
-    candidates = [c for c in chain if _executor(c) != skip]
+    role = roles.role_of(task)
+    # Chain entries are only declared (no token): drop anyone the task's role forbids as author.
+    # Security needs an authenticated executor, so its handoff always escalates to a human.
+    candidates = [c for c in chain if _executor(c) != skip
+                  and roles.author_allowed(role, roles.family_of(*_executor(c)))[0]]
     target = next_executor(store, candidates, now)
     if target is None:
         return {'action': 'escalate', 'attempt': None, 'reason': 'no available executor in chain'}

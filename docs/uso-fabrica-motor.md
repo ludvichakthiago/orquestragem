@@ -5,7 +5,7 @@ O motor guarda o estado, as permissoes e a validacao. O Hermes decide e delega p
 ## Preparo (dono, uma vez)
 
 1. `python -I -B scripts/fabrica_admin.py init` cria a chave de assinatura e os perfis de comando.
-2. `python -I -B scripts/fabrica_admin.py agent-add NOME --roles reviewer` registra um revisor. O token vai para um arquivo do dono e nunca e impresso.
+2. `python -I -B scripts/fabrica_admin.py agent-add NOME --roles reviewer --family claude` registra um revisor e a familia do modelo dele. O token vai para um arquivo do dono e nunca e impresso. `agent-family NOME FAMILIA` corrige a familia de um agente antigo. Tarefas de security so aceitam executor e revisor com familia registrada nao local.
 3. Reinicie o painel local para carregar as operacoes do motor.
 
 ## Fluxo de uma tarefa
@@ -16,7 +16,8 @@ Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
 |---|---|
 | `plan` | lista tarefas prontas, em espera e a capacidade |
 | `usage` | mostra VRAM, RAM e tokens reservados |
-| `create` | cria uma tarefa pronta com requisitos e criterios (cada criterio exige tipos de evidencia) |
+| `create` | cria uma tarefa pronta com requisitos e criterios (cada criterio exige tipos de evidencia); `--role` define o papel (padrao `dev`) |
+| `route` | consulta qual modelo ou agente executa um papel (somente leitura) |
 | `admit` | reserva a vaga de uma tarefa pronta |
 | `open` | abre o Attempt da tarefa admitida |
 | `worktree` | cria o worktree isolado do Attempt |
@@ -42,5 +43,6 @@ Ordem: create, plan, admit, open, worktree, trabalho e commit, confirm, report, 
 ## Regras
 
 - Ninguem revisa o proprio trabalho: o revisor e outro agente registrado.
+- Papeis (`dashboard/roles.py`): gestor no `qwen3.8:27b` local; dev no `qwen2.5-coder:14b` local so se mecanico (`route --mechanical`), senao claude; ux e security so claude; revisor de outra familia que o autor. Tarefa de security recusa autor local e revisao por modelo local.
 - O chamador escolhe so o nome do perfil de teste, nunca o comando.
 - Tokens ficam em arquivo; nao os coloque em chat nem em argumentos.

@@ -143,14 +143,14 @@ class Store:
         if kind == 'Task' and data['retry_budget']['used_attempts'] < old['retry_budget']['used_attempts']:
             raise ContractError('budget cannot decrease')
         if kind == 'Task' and old['state'] != 'draft' and any(
-                data.get(k) != old.get(k) for k in ('kind', 'requirements', 'acceptance_criteria', 'dependencies')):
+                data.get(k) != old.get(k) for k in ('kind', 'role', 'requirements', 'acceptance_criteria', 'dependencies')):
             raise ContractError('task definition is frozen once it leaves draft')
         if kind == 'Task' and (data['delivery_decision'] != old['delivery_decision'] or
                               data['retry_budget']['max_attempts'] != old['retry_budget']['max_attempts'] or
                               data.get('delivery_approval_ref') != old.get('delivery_approval_ref')):
             raise ContractError('approval and budget policy require dedicated authorization')
         if kind == 'Attempt' and any(data.get(k) != old.get(k) for k in
-                ('number','fencing_token','idempotency_key','input_digest','executor')):
+                ('number','fencing_token','idempotency_key','input_digest','executor','extensions')):
             raise ContractError('attempt execution identity is immutable')
         if kind == 'Attempt' and any(data.get('provider_refs', {}).get(k) != v
                                      for k, v in old['provider_refs'].items()):
@@ -237,7 +237,8 @@ class Store:
         if not entry or entry['kind'] != kind:
             raise ContractError('acceptance target missing')
         if kind == 'Task':
-            verdict = quality_gate.decide(catalog, entry['data']['project_id'], ident)
+            verdict = quality_gate.decide(catalog, entry['data']['project_id'], ident,
+                                          quality_gate.registry(self, conn))
             if (verdict['decision'] != 'accept' or basis.get('subject_id') != verdict['subject_id']
                     or sorted(basis['evidence_ids']) != verdict['evidence_ids']):
                 raise ContractError('acceptance basis does not match the quality gate verdict')

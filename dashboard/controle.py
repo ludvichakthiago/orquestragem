@@ -34,6 +34,7 @@ import project_context
 import integration
 import release_package
 import router
+import roles
 import task_metrics
 import budget as budget_policy
 import incidents
@@ -562,6 +563,13 @@ def engine(folder,op,req):
         for attempt_id in before:
             if store.get(attempt_id)['state']=='cancelled':
                 resource_policy.release(store,attempt_id)
+    def executor_family():
+        """Registry family of an AUTHENTICATED executor (token given), else None (declared only)."""
+        if req.get('token') is None:
+            return None
+        executor=req.get('executor') or {}
+        agent=agent_registry.authenticate(store,executor.get('agent'),req.get('token'),'executor')
+        return agent_registry.family(store,agent)
     def worktree_of(attempt):
         """The caller never supplies a path: it is derived from the Attempt itself."""
         folder_wt=STATE/'orquestragem/worktrees'/attempt['task_id']
@@ -594,10 +602,34 @@ def engine(folder,op,req):
         # The destination is fixed by the engine; the caller never supplies a path.
         return {'exported':learning.export_rules(store,project_id,STATE/'orquestragem/regras-hermes.md')}
     if op=='route':
-        grants=[g for g in budget_policy.status(store,project_id)['grants'] if g['active'] and g['remaining_tokens']>0]
+        active=[g for g in budget_policy.status(store,project_id)['grants'] if g['active']]
+        authorized=bool(active)  # owner authorization: any live grant (subscriptions skip the token limit)
+        grants=[g for g in active if g['remaining_tokens']>0]
         left=max([g['remaining_tokens'] for g in grants],default=0)
+        role=req.get('role')
+        for key in ('task_id','attempt_id','role'):
+            if req.get(key) is not None and not isinstance(req[key],str):
+                raise ValueError('Campo inválido: '+key)
+        if req.get('task_id') is not None:  # the stored role wins; a different explicit role is refused
+            entry=store.catalog().get(req['task_id'],{})
+            if entry.get('kind')!='Task' or entry['data']['project_id']!=project_id:
+                raise ValueError('Tarefa não pertence a este projeto.')
+            stored=roles.role_of(entry['data'])
+            if role is not None and role!=stored:
+                raise ValueError('role difere do papel gravado na tarefa')
+            role=stored
+        author=None
+        if req.get('attempt_id') is not None:  # revisor: family of the attempt's author, from the engine
+            owned(req['attempt_id'])
+            attempt=store.get(req['attempt_id'])
+            if req.get('task_id') is not None and attempt['task_id']!=req['task_id']:
+                raise ValueError('attempt_id não pertence a task_id')
+            author=roles.executor_family(attempt)
+        elif role=='revisor':
+            raise ValueError('revisor exige attempt_id (familia do autor)')
         return router.route(req.get('task_kind'),req.get('requirements') or {},usage=resource_policy.usage(store),
-            external_authorized=bool(grants),budget_left_tokens=left if grants else None)
+            external_authorized=authorized,budget_left_tokens=left if grants else None,
+            role=role,author_family=author,authorized_providers={g['provider'] for g in active})
     for key in ('attempt_id','task_id','request_id'):
         if key in req and op in ('metrics_record','metrics_summary','budget_call','resource_reserve') and not isinstance(req[key],str):
             raise ValueError('Campo inválido: '+key)
@@ -654,6 +686,9 @@ def engine(folder,op,req):
         if type(budget) is not int or not 1<=budget<=5:
             raise ValueError('Campo inválido: max_attempts')
         kind=req.get('kind','implementation')
+        role=req.get('role',roles.DEFAULT_ROLE)
+        if role not in roles.ROLES:
+            raise ValueError('Campo inválido: role')
         request=req.get('request_id')
         if request is not None and not (isinstance(request,str) and 1<=len(request)<=100):
             raise ValueError('Campo inválido: request_id')
@@ -661,17 +696,17 @@ def engine(folder,op,req):
         value=dict(contract_runtime.envelope(project_id,tid),revision=1,kind=kind,
             requirements=items('requirements',('id','text')),acceptance_criteria=criteria,dependencies=[],
             state='draft',delivery_decision='not_applicable' if kind=='analysis' else 'pending',
-            policy_ref='fabrica-engine-v1',retry_budget={'max_attempts':budget,'used_attempts':0})
+            policy_ref='fabrica-engine-v1',retry_budget={'max_attempts':budget,'used_attempts':0},role=role)
         with store.transaction() as conn:
             known=store.catalog(conn).get(tid)
             if known:
-                same=all(known['data'].get(k)==value[k] for k in ('kind','requirements','acceptance_criteria','retry_budget'))
+                same=all(known['data'].get(k)==value[k] for k in ('kind','requirements','acceptance_criteria','retry_budget')) and roles.role_of(known['data'])==role
                 if not same:
                     raise ValueError('request_id ja usado por outra tarefa')
-                return {'task_id':tid,'revision':known['data']['revision'],'replay':True}
+                return {'task_id':tid,'revision':known['data']['revision'],'role':role,'replay':True}
             store.insert('Task',value,conn=conn)
             store.transition('Task',tid,'ready',expected_revision=1,conn=conn)
-            return {'task_id':tid,'revision':store.get(tid,conn=conn)['revision']}
+            return {'task_id':tid,'revision':store.get(tid,conn=conn)['revision'],'role':role}
     if op in ('gate_snapshot','gate_check','gate_review'):
         owned(req.get('attempt_id'))
         attempt=store.get(req['attempt_id'])
@@ -682,7 +717,8 @@ def engine(folder,op,req):
         if op=='gate_review':
             reviewer=agent_registry.authenticate(store,req.get('agent_id'),req.get('token'),'reviewer')
             return gate_checks.record_review(store,attempt['id'],reviewer,req.get('result'),criteria,
-                req.get('notes'),kind=req.get('kind','review'))
+                req.get('notes'),kind=req.get('kind','review'),
+                reviewer_family=agent_registry.family(store,reviewer))
         if not path.is_dir() or not meta.is_file():
             raise ContractError('worktree missing for attempt; create it with worktree_create')
         if op=='gate_snapshot':
@@ -718,7 +754,8 @@ def engine(folder,op,req):
     if op=='attempt_open':
         return attempt_dispatch.open_attempt(store,project_id,req.get('task_id'),
             executor=req.get('executor'),request_id=req.get('request_id'),
-            input_digest=req.get('input_digest'),expected_task_revision=req.get('expected_revision'))
+            input_digest=req.get('input_digest'),expected_task_revision=req.get('expected_revision'),
+            verified_family=executor_family())
     if op=='attempt_report':
         owned(req.get('attempt_id'))
         current=store.get(req['attempt_id'])
@@ -750,7 +787,7 @@ def engine(folder,op,req):
         result=attempt_dispatch.replace_executor(store,project_id,req.get('task_id'),
             new_executor=req.get('executor'),request_id=req.get('request_id'),
             reason=req.get('reason'),input_digest=req.get('input_digest'),
-            fallback_context=req.get('fallback_context'))
+            fallback_context=req.get('fallback_context'),verified_family=executor_family())
         release_replaced(req.get('task_id'),before)
         return result
     entry=store.catalog().get(req.get('task_id') if isinstance(req.get('task_id'),str) else '',{})
@@ -773,7 +810,12 @@ def control(req):
     op=req.get('action')
     if op=='task_plan':
         project_id=str(uuid.uuid5(uuid.NAMESPACE_URL,str(folder.resolve()).casefold()))
-        return task_scheduler.plan(contract_runtime.store(BOOK),project_id,max_parallel=1)
+        store=contract_runtime.store(BOOK)
+        result=task_scheduler.plan(store,project_id,max_parallel=1)
+        listed=set(result['ready'])|set(result['deferred'])|set(result['waiting'])
+        result['roles']={e['data']['id']:roles.role_of(e['data']) for e in store.catalog().values()
+                         if e['kind']=='Task' and e['data']['id'] in listed}
+        return result
     if op=='task_admit':
         project_id=str(uuid.uuid5(uuid.NAMESPACE_URL,str(folder.resolve()).casefold()))
         return task_admission.admit(contract_runtime.store(BOOK),project_id,

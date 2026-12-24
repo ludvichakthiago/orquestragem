@@ -15,8 +15,10 @@ import secrets
 
 try:
     from .contracts import ContractError, actor_key
+    from . import roles as roles_
 except ImportError:
     from contracts import ContractError, actor_key
+    import roles as roles_
 
 ROLES = frozenset({'executor', 'reviewer', 'approver'})
 MAX_FAILURES = 5
@@ -50,6 +52,9 @@ def _ensure(conn):
                  'agent_id TEXT PRIMARY KEY, display TEXT NOT NULL, roles TEXT NOT NULL, '
                  'salt BLOB NOT NULL, token_hash BLOB NOT NULL, disabled INTEGER NOT NULL DEFAULT 0, '
                  'failures INTEGER NOT NULL DEFAULT 0, locked_until TEXT, created_at TEXT NOT NULL)')
+    # Additive migration: model family set by the owner (None = not declared; never trusted for security).
+    if 'family' not in {row[1] for row in conn.execute('PRAGMA table_info(contract_agents)')}:
+        conn.execute('ALTER TABLE contract_agents ADD COLUMN family TEXT')
 
 
 def _hash(token, salt):
@@ -69,17 +74,43 @@ def _roles(roles):
     return sorted(set(roles))
 
 
-def register(store, agent_id, roles, *, conn=None):
-    key, role_list = _key(agent_id), _roles(roles)
+def _family(family):
+    try:
+        return roles_.check_family(family)
+    except ValueError as exc:
+        raise ContractError(str(exc)) from None
+
+
+def register(store, agent_id, roles, *, family=None, conn=None):
+    key, role_list, family = _key(agent_id), _roles(roles), _family(family)
     token, salt = secrets.token_urlsafe(32), os.urandom(16)
     with _scope(store, conn) as c:
         _ensure(c)
         if c.execute('SELECT 1 FROM contract_agents WHERE agent_id=?', (key,)).fetchone():
             raise ContractError('agent already registered')
-        c.execute('INSERT INTO contract_agents VALUES(?,?,?,?,?,0,0,NULL,?)',
+        c.execute('INSERT INTO contract_agents(agent_id, display, roles, salt, token_hash, disabled, '
+                  'failures, locked_until, created_at, family) VALUES(?,?,?,?,?,0,0,NULL,?,?)',
                   (key, ' '.join(agent_id.split()), json.dumps(role_list), salt,
-                   _hash(token, salt), _iso(datetime.now(timezone.utc))))
-    return {'agent_id': key, 'roles': role_list, 'token': token}
+                   _hash(token, salt), _iso(datetime.now(timezone.utc)), family))
+    return {'agent_id': key, 'roles': role_list, 'family': family, 'token': token}
+
+
+def family(store, agent_id, *, conn=None):
+    """Family the owner registered for this agent, or None. Call after authenticate()."""
+    key = _key(agent_id)
+    with _scope(store, conn) as c:
+        _ensure(c)
+        row = c.execute('SELECT family FROM contract_agents WHERE agent_id=?', (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_family(store, agent_id, family_, *, conn=None):
+    """Owner-only (admin CLI): declare the model family of an existing agent."""
+    key, family_ = _key(agent_id), _family(family_)
+    with _scope(store, conn) as c:
+        _existing(c, key)
+        c.execute('UPDATE contract_agents SET family=? WHERE agent_id=?', (family_, key))
+    return {'agent_id': key, 'family': family_}
 
 
 def _check(c, key, token, role, moment):
@@ -154,8 +185,8 @@ def list_agents(store, *, conn=None):
     with _scope(store, conn) as c:
         _ensure(c)
         return [{'agent_id': r[0], 'display': r[1], 'roles': json.loads(r[2]),
-                 'disabled': bool(r[3]), 'locked_until': r[4], 'created_at': r[5]}
-                for r in c.execute('SELECT agent_id, display, roles, disabled, locked_until, created_at '
+                 'disabled': bool(r[3]), 'locked_until': r[4], 'created_at': r[5], 'family': r[6]}
+                for r in c.execute('SELECT agent_id, display, roles, disabled, locked_until, created_at, family '
                                    'FROM contract_agents ORDER BY agent_id')]
 
 

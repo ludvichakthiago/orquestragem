@@ -127,5 +127,29 @@ class RouterTests(unittest.TestCase):
         self.assertNotEqual(result.get('model'), 'external')
 
 
+    def test_role_none_matches_legacy_route(self):
+        for kind in router.CAPABILITIES:
+            for level in ('low', 'medium', 'high'):
+                self.assertEqual(router.route(kind, req(level), usage=usage()),
+                                 router.route(kind, req(level), usage=usage(), role=None))
+
+    def test_role_never_returns_forbidden_family(self):
+        import roles
+        for role in roles.ROLES:
+            for author in roles.FAMILIES + (None,):
+                for auth, left in ((False, None), (True, 1000)):
+                    r = router.route('implementation', req('high', mechanical=True), usage=usage(),
+                                     role=role, author_family=author, external_authorized=auth,
+                                     budget_left_tokens=left)
+                    if 'decision' in r:
+                        continue
+                    self.assertNotIn(r['family'], roles.PROFILES[role]['forbidden'])
+                    self.assertIn(r['family'], roles.AVAILABLE_FAMILIES)
+
+    def test_gestor_respects_heavy_exclusivity(self):
+        r = router.route('analysis', req('low'), usage=usage(4200, 2000, ['qwen3.5:4b']), role='gestor')
+        self.assertEqual(r['decision'], 'wait')
+
+
 if __name__ == '__main__':
     unittest.main()

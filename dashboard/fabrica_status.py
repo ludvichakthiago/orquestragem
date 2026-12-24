@@ -1,9 +1,9 @@
 """Leitura somente consultiva da fabrica para o painel. Sem tokens, segredos, textos de tarefa ou ids de pedido."""
 try:
-    from . import (resource_policy, task_metrics, budget, incidents, quality_gate)
+    from . import (resource_policy, task_metrics, budget, incidents, quality_gate, roles)
     from .contracts import ContractError
 except ImportError:
-    import resource_policy, task_metrics, budget, incidents, quality_gate
+    import resource_policy, task_metrics, budget, incidents, quality_gate, roles
     from contracts import ContractError
 
 MAX_TASKS = 60
@@ -38,6 +38,7 @@ def _tasks(store, project_id):
                 if len(groups[name]) < MAX_TASKS:
                     budget_ = task['retry_budget']
                     groups[name].append({'id': short(task['id']), 'full_id': task['id'], 'kind': task['kind'],
+                                         'role': roles.role_of(task),
                                          'state': task['state'], 'attempts_used': budget_['used_attempts'],
                                          'attempts_max': budget_['max_attempts']})
     return groups, counts, [t['id'] for t in items]

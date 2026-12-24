@@ -7,11 +7,13 @@ only if its artifact_refs carry the subject id AND digest; anything else is stal
 from contextlib import nullcontext
 
 try:
-    from .contracts import ContractError, same_actor
-    from . import gate_signing
+    from .contracts import ContractError, same_actor, actor_key
+    from . import gate_signing, roles, agent_registry
 except ImportError:
-    from contracts import ContractError, same_actor
+    from contracts import ContractError, same_actor, actor_key
     import gate_signing
+    import roles
+    import agent_registry
 
 GATE_VERSION = 1
 
@@ -68,7 +70,30 @@ def _trusted(catalog, ev, attempt):
     return ev['kind'] in ATTESTATIONS and validator == REVIEW_VALIDATOR and bool(ev.get('reviewer_id'))
 
 
-def _evaluate(catalog, project_id, task_id):
+def registry(store, conn):
+    """Current reviewer families: {agent_id: (family, disabled)} from the agent registry."""
+    return {a['agent_id']: (a['family'], a['disabled']) for a in agent_registry.list_agents(store, conn=conn)}
+
+
+def _reviewer_family(ev, agents, security=False):
+    """Family recorded in the review, only while the registry still holds it (revocation-aware).
+
+    Returns (family, revoked). Reviews recorded without a family keep the legacy meaning (None) in
+    dev; in security they are revoked once the reviewer is disabled or removed.
+    """
+    recorded = (ev.get('extensions') or {}).get(roles.REVIEWER_FAMILY_KEY)
+    current = (agents or {}).get(actor_key(ev.get('reviewer_id')))
+    if recorded is None:
+        if security and (current is None or current[1]):  # legacy review: still revocable in security
+            return None, True
+        return None, False
+    if current is None or current[1] or current[0] != recorded:  # removed, disabled or demoted
+        return None, True
+    return recorded, False
+
+
+def _evaluate(catalog, project_id, task_id, agents=None):
+    """agents = registry(store, conn); without it every family-bearing review is treated as revoked."""
     task = _task(catalog, project_id, task_id)
     result = dict(decision='not_ready', missing=[], failed=[], stale=[], rejected_reviews=[],
                   untrusted=[], evidence_ids=[], subject_id=None)
@@ -87,6 +112,13 @@ def _evaluate(catalog, project_id, task_id):
             result['stale'].append(ev['id'])
         elif ev['kind'] in ATTESTATIONS and (same_actor(ev.get('reviewer_id'), deliverable['author_id'])
                                              or same_actor(ev.get('reviewer_id'), attempt['executor']['agent'])):
+            result['rejected_reviews'].append(ev['id'])
+        elif ev['kind'] in ATTESTATIONS and (
+                _reviewer_family(ev, agents, roles.role_of(task) == 'security')[1]
+                or not roles.review_allowed(roles.role_of(task), roles.executor_family(attempt),
+                                            _reviewer_family(ev, agents)[0])[0]):
+            # Family rule per role (security never reviewed by a local model; cross-family when on),
+            # checked against the reviewer's CURRENT registry family.
             result['rejected_reviews'].append(ev['id'])
         elif not _trusted(catalog, ev, attempt):
             result['untrusted'].append(ev['id'])
@@ -147,7 +179,7 @@ decide = _evaluate
 def evaluate(store, project_id, task_id, *, conn=None):
     """Read-only decision: accept | repair | escalate | wait | not_ready."""
     with _scope(store, conn) as db:
-        return _evaluate(store.catalog(db), project_id, task_id)
+        return _evaluate(store.catalog(db), project_id, task_id, registry(store, db))
 
 
 def _label(items):
@@ -162,7 +194,7 @@ def apply(store, project_id, task_id, *, conn=None):
         if task['state'] == 'completed':
             return dict(decision='accept', task_state='completed', replay=True,
                         evidence_ids=[], subject_id=None)
-        verdict = _evaluate(catalog, project_id, task_id)
+        verdict = _evaluate(catalog, project_id, task_id, registry(store, db))
         out = dict(verdict, replay=False, task_state=task['state'])
         if verdict['decision'] == 'not_ready':
             return out

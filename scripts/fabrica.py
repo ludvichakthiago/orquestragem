@@ -16,6 +16,7 @@ import urllib.request
 import uuid
 
 URL = 'http://127.0.0.1:8765/api/control'
+ROLES = ('gestor', 'dev', 'security', 'ux', 'revisor')  # mesmo conjunto de dashboard/roles.py
 
 
 def call(body, url=URL, timeout=900):
@@ -65,17 +66,27 @@ def build(args):
                 raise SystemExit('--criterion deve ser ID|descricao|tipos (3 campos, nenhum vazio): ' + raw)
             criteria.append({'id': parts[0].strip(), 'description': parts[1].strip(),
                              'required_evidence_kinds': csv_list(parts[2])})
-        return dict(base, action='task_create', kind=args.kind, requirements=requirements,
+        return dict(base, action='task_create', kind=args.kind, role=args.role, requirements=requirements,
                     acceptance_criteria=criteria, max_attempts=args.max_attempts,
                     request_id=args.request or str(uuid.uuid4()))
+    if cmd == 'route':
+        requirements = {'complexity': args.complexity, 'mechanical': args.mechanical}
+        body = dict(base, action='route', task_kind=args.kind, requirements=requirements)
+        for key, value in (('role', args.role), ('task_id', args.task), ('attempt_id', args.attempt)):
+            if value:
+                body[key] = value
+        return body
     if cmd == 'admit':
         return dict(base, action='task_admit', task_id=args.task, expected_revision=args.revision,
                     request_id=args.request or str(uuid.uuid4()))
     if cmd == 'open':
         prompt = read_text(args.prompt_file) if args.prompt_file else args.prompt
-        return dict(base, action='attempt_open', task_id=args.task, expected_revision=args.revision,
+        body = dict(base, action='attempt_open', task_id=args.task, expected_revision=args.revision,
                     request_id=args.request or str(uuid.uuid4()),
                     executor={'agent': args.agent, 'model': args.model}, input_digest=digest_of(prompt))
+        if args.token_file:  # executor authentication; required for security tasks
+            body['token'] = read_text(args.token_file).strip()
+        return body
     if cmd == 'worktree':
         return dict(base, action='worktree_create', task_id=args.task, number=args.number)
     if cmd == 'confirm':
@@ -119,17 +130,27 @@ def parser():
     sub.add_parser('usage', help='VRAM, RAM e tokens reservados')
     n = sub.add_parser('create', help='cria uma tarefa pronta no motor')
     n.add_argument('--kind', choices=['analysis', 'implementation', 'maintenance'], default='implementation')
+    n.add_argument('--role', choices=ROLES, default='dev',
+                   help='papel: gestor, dev, security (so agente nao local), ux ou revisor')
     n.add_argument('--requirement', action='append', required=True, help='texto do requisito (repita)')
     n.add_argument('--criterion', action='append', required=True,
                    help='ID|descricao|tipos de evidencia separados por virgula, ex.: c1|Testes passam|test')
     n.add_argument('--max-attempts', type=int, default=2)
     n.add_argument('--request', help='id da requisicao; repetir com o mesmo id nao duplica a tarefa')
+    rt = sub.add_parser('route', help='qual modelo/agente executa o papel (somente consulta)')
+    rt.add_argument('--kind', choices=['analysis', 'implementation', 'maintenance'], default='implementation')
+    rt.add_argument('--complexity', choices=['low', 'medium', 'high'], default='medium')
+    rt.add_argument('--mechanical', action='store_true', help='tarefa mecanica: dev pode ficar no local')
+    rt.add_argument('--role', choices=ROLES, help='papel; sem ele usa o da --task ou o roteamento antigo')
+    rt.add_argument('--task', help='usa o papel gravado na tarefa')
+    rt.add_argument('--attempt', help='para revisor: familia do autor vem deste Attempt')
     a = sub.add_parser('admit', help='reserva a vaga de uma tarefa pronta')
     a.add_argument('--task', required=True); a.add_argument('--revision', type=int, required=True)
     a.add_argument('--request')
     o = sub.add_parser('open', help='abre o Attempt da tarefa admitida')
     o.add_argument('--task', required=True); o.add_argument('--revision', type=int, required=True)
     o.add_argument('--agent', required=True); o.add_argument('--model', required=True)
+    o.add_argument('--token-file', help='token do executor registrado (obrigatorio em tarefa security)')
     o.add_argument('--request'); g = o.add_mutually_exclusive_group(required=True)
     g.add_argument('--prompt'); g.add_argument('--prompt-file')
     w = sub.add_parser('worktree', help='cria o worktree isolado do Attempt')

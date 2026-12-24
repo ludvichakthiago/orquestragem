@@ -3,11 +3,21 @@
 No I/O, no clock. Heavy models run alone; local models never overlap a heavy one;
 VRAM/RAM never exceed the usable limits. External fallback needs explicit
 authorization and a positive token budget.
+
+With role= (papel) the choice follows roles.PROFILES: gestor and mechanical dev stay local,
+ux/security/non-mechanical dev go to the subscription agent, and the
+revisor is an agent of another family than the attempt's author. A forbidden family is never
+returned. Every external agent needs external_authorized (an active owner grant, budget.py);
+roles.SUBSCRIPTION_FAMILIES skip only the token-budget check, other external families need both.
+authorized_providers (providers of the live grants) limits the authorization to grants whose
+provider is the chosen agent's family: an 'openai-api' grant never authorizes claude.
 """
 try:
     from .resource_policy import MODEL_PROFILES, usable
+    from . import roles as roles_
 except ImportError:
     from resource_policy import MODEL_PROFILES, usable
+    import roles as roles_
 
 COMPLEXITY = {'low': 1, 'medium': 2, 'high': 3}
 EXTERNAL = 'external'
@@ -58,10 +68,80 @@ def _validate(task_kind, requirements, usage, limits, external_authorized, budge
     return COMPLEXITY[level], active
 
 
+def _fits(model, usage, active, limits):
+    max_vram, max_ram = usable(limits)
+    vram, ram, heavy = MODEL_PROFILES[model]
+    local_active = [a for a in active if MODEL_PROFILES.get(a['model'], (0,))[0] > 0]
+    heavy_active = any(MODEL_PROFILES.get(a['model'], (0, 0, False))[2] for a in active)
+    if heavy_active or (heavy and local_active):
+        return False
+    return (usage['vram_used_mb'] + vram <= max_vram and usage['ram_used_mb'] + ram <= max_ram)
+
+
+def _agent(role, agent, need, external_authorized, budget, providers=None):
+    family = roles_.AGENT_FAMILY[agent]
+    if family in roles_.PROFILES[role]['forbidden'] or family not in roles_.AVAILABLE_FAMILIES:
+        return {'decision': 'wait', 'role': role, 'reason': 'agent %s unavailable for role %s' % (agent, role)}
+    # providers (from live owner grants) narrows the authorization to grants for this very family.
+    if not external_authorized or (providers is not None and family not in providers):
+        return {'decision': 'wait', 'role': role,
+                'reason': 'role %s needs agent %s; external not authorized by the owner' % (role, agent)}
+    if family in roles_.SUBSCRIPTION_FAMILIES:  # fixed-quota subscription: authorized, no token budget
+        return {'model': agent, 'agent': agent, 'family': family, 'external': True, 'role': role,
+                'subscription': True, 'fallbacks': [],
+                'reason': 'role %s maps to subscription agent %s' % (role, agent)}
+    if not (external_authorized and budget is not None and budget > 0 and need <= budget):
+        return {'decision': 'wait', 'role': role,
+                'reason': 'role %s needs agent %s; external not authorized or no budget' % (role, agent)}
+    return {'model': agent, 'agent': agent, 'family': family, 'external': True, 'role': role,
+            'fallbacks': [], 'reason': 'role %s maps to agent %s' % (role, agent)}
+
+
+def _route_role(role, requirements, usage, active, limits, external_authorized, budget,
+                author_family, providers):
+    profile = roles_.PROFILES[role]
+    need = requirements.get('tokens', 1)
+    if role == 'revisor':
+        pick = roles_.reviewer_for(author_family)
+        if pick is None:
+            return {'decision': 'wait', 'role': role,
+                    'reason': 'no reviewer of a different family than %s available' % author_family}
+        agent = next(a for a, f in roles_.AGENT_FAMILY.items() if f == pick['family'])
+        out = _agent(role, agent, need, external_authorized, budget, providers)
+        if 'model' in out:
+            out['cross_family'] = pick['cross_family']
+        return out
+    local = profile['local']
+    if role == 'dev' and requirements.get('mechanical') is not True:
+        local = None
+    if local:
+        if _fits(local, usage, active, limits):
+            return {'model': local, 'agent': 'hermes', 'family': roles_.family_of(model=local),
+                    'external': False, 'role': role, 'fallbacks': [],
+                    'reason': 'role %s maps to local %s' % (role, local)}
+        if not profile['agent']:
+            return {'decision': 'wait', 'role': role,
+                    'reason': 'local %s for role %s does not fit VRAM/RAM/heavy exclusivity' % (local, role)}
+    return _agent(role, profile['agent'], need, external_authorized, budget, providers)
+
+
 def route(task_kind, requirements, *, usage, limits=None, external_authorized=False,
-          budget_left_tokens=None):
+          budget_left_tokens=None, role=None, author_family=None, authorized_providers=None):
     level, active = _validate(task_kind, requirements, usage, limits, external_authorized,
                               budget_left_tokens)
+    if role is not None:
+        roles_.check_role(role)
+        if author_family is not None and author_family not in roles_.FAMILIES:
+            raise ValueError('unknown author_family')
+        if 'mechanical' in requirements and type(requirements['mechanical']) is not bool:
+            raise ValueError('mechanical must be a bool')
+        if authorized_providers is not None and not (
+                type(authorized_providers) in (set, frozenset, list, tuple)
+                and all(type(p) is str for p in authorized_providers)):
+            raise ValueError('authorized_providers must be a collection of provider names')
+        providers = None if authorized_providers is None else frozenset(authorized_providers)
+        return _route_role(role, requirements, usage, active, limits, external_authorized,
+                           budget_left_tokens, author_family, providers)
     max_vram, max_ram = usable(limits)
     vram_used, ram_used = usage['vram_used_mb'], usage['ram_used_mb']
     local_active = [a for a in active if MODEL_PROFILES.get(a['model'], (0,))[0] > 0]

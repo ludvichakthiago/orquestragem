@@ -21,10 +21,12 @@ import task_admission
 import agent_registry
 import gate_signing
 import fabrica
+import roles
 from contracts import ContractError
 
 DIGEST = {'algorithm': 'sha256', 'value': 'e' * 64}
 HERMES = {'agent': 'hermes', 'model': 'qwen3.8:27b'}
+CLAUDE = {'agent': 'claude', 'model': 'claude-opus'}
 
 
 def git(cwd, *args):
@@ -70,8 +72,10 @@ class FlowTests(unittest.TestCase):
     def deliver_until_report(self):
         admitted = self.call('task_admit', task_id=self.task, expected_revision=2, request_id=str(uuid.uuid4()))
         self.assertEqual(admitted['state'], 'running')
-        opened = self.call('attempt_open', task_id=self.task, executor=HERMES, request_id=str(uuid.uuid4()),
-                           input_digest=DIGEST, expected_revision=self.store.get(self.task)['revision'])
+        auth = {'token': self.open_token} if getattr(self, 'open_token', None) else {}
+        opened = self.call('attempt_open', task_id=self.task, executor=getattr(self, 'executor', HERMES),
+                           request_id=str(uuid.uuid4()), input_digest=DIGEST,
+                           expected_revision=self.store.get(self.task)['revision'], **auth)
         self.attempt = opened['attempt']['id']
         wt = self.call('worktree_create', task_id=self.task, number=1)
         (Path(wt['path']) / 'm.py').write_text('x = 2\n')
@@ -311,6 +315,262 @@ class FlowTests(unittest.TestCase):
         self.assertLess(ok['free_vram_mb'], 24576)
         with self.assertRaises(ValueError):
             self.call('capacity_check')
+
+    def use_role_task(self, role):
+        made = self.call('task_create', kind='implementation', role=role,
+                         requirements=[{'id': 'r1', 'text': 'atualizar m.py'}],
+                         acceptance_criteria=[{'id': 'c1', 'description': 'm.py atualizado',
+                                               'required_evidence_kinds': ['test']}])
+        self.assertEqual(made['role'], role)
+        self.store.transition('Task', self.task, 'cancelled', expected_revision=2, reason='libera o unico slot')
+        self.task = made['task_id']
+
+    def review(self, agent, token, result='pass'):
+        return self.call('gate_review', agent_id=agent, token=token, attempt_id=self.attempt,
+                         result=result, criterion_ids=['c1'], notes='conferido')
+
+    def test_role_defaults_to_dev_and_shows_in_plan_and_status(self):
+        import fabrica_status
+        self.assertEqual(self.call('task_plan')['roles'][self.task], 'dev')  # legacy task
+        self.use_role_task('ux')
+        self.assertEqual(self.store.get(self.task)['role'], 'ux')
+        self.assertEqual(self.call('task_plan')['roles'][self.task], 'ux')
+        ready = fabrica_status.snapshot(self.store, self.pid)['tasks']['ready']
+        self.assertEqual([t['role'] for t in ready], ['ux'])
+        with self.assertRaises(ValueError):
+            self.call('task_create', role='chefe', requirements=[{'id': 'r1', 'text': 'x'}],
+                      acceptance_criteria=[{'id': 'c1', 'description': 'd', 'required_evidence_kinds': ['test']}])
+
+    def test_task_create_replay_with_other_role_is_refused(self):
+        body = dict(requirements=[{'id': 'r1', 'text': 'x'}], request_id='req-role',
+                    acceptance_criteria=[{'id': 'c1', 'description': 'd', 'required_evidence_kinds': ['test']}])
+        self.call('task_create', role='ux', **body)
+        self.assertTrue(self.call('task_create', role='ux', **body)['replay'])
+        with self.assertRaises(ValueError):
+            self.call('task_create', role='security', **body)
+
+    def admit_role_task(self, role):
+        self.use_role_task(role)
+        self.call('task_admit', task_id=self.task, expected_revision=2, request_id=str(uuid.uuid4()))
+        return self.store.get(self.task)['revision']
+
+    def open_with(self, executor, revision, **extra):
+        return self.call('attempt_open', task_id=self.task, executor=executor, request_id=str(uuid.uuid4()),
+                         input_digest=DIGEST, expected_revision=revision, **extra)
+
+    def test_security_task_refuses_local_author(self):
+        revision = self.admit_role_task('security')
+        for local in (HERMES, {'agent': 'hermes', 'model': 'gemma4:12b'}, {'agent': 'x', 'model': 'y'},
+                      {'agent': 'x', 'model': 'gpt-oss:20b'}, {'agent': 'x', 'model': 'qwen3-14b-claude-distill'}):
+            with self.assertRaises(ContractError):
+                self.open_with(local, revision)
+        self.assertEqual(self.store.get(self.task)['retry_budget']['used_attempts'], 0)
+
+    def test_security_author_must_authenticate_with_registered_family(self):
+        revision = self.admit_role_task('security')
+        with self.assertRaises(ContractError):  # declared claude, no token
+            self.open_with(CLAUDE, revision)
+        local = agent_registry.register(self.store, 'claude-falso', ['executor'], family='local-qwen')['token']
+        with self.assertRaises(ContractError):  # name says claude, registry says local
+            self.open_with({'agent': 'claude-falso', 'model': 'claude-opus'}, revision, token=local)
+        unknown = agent_registry.register(self.store, 'sem-familia', ['executor'])['token']
+        with self.assertRaises(ContractError):
+            self.open_with({'agent': 'sem-familia', 'model': 'claude-opus'}, revision, token=unknown)
+        real = agent_registry.register(self.store, 'claude', ['executor'], family='claude')['token']
+        with self.assertRaises(ContractError):  # registered claude but declares a local model
+            self.open_with({'agent': 'claude', 'model': 'qwen3.8:27b'}, revision, token=real)
+        with self.assertRaises(ContractError):  # wrong token
+            self.open_with(CLAUDE, revision, token=local)
+        opened = self.open_with(CLAUDE, revision, token=real)
+        self.assertEqual(opened['attempt']['extensions'], {roles.EXECUTOR_FAMILY_KEY: 'claude'})
+
+    def test_dev_task_with_hermes_needs_no_token(self):
+        self.deliver()
+        self.assertNotIn('extensions', self.store.get(self.attempt))
+
+    def deliver_security_by_claude(self):
+        self.use_role_task('security')
+        self.executor = CLAUDE
+        self.open_token = agent_registry.register(self.store, 'claude', ['executor'], family='claude')['token']
+        self.deliver()
+        self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
+
+    def test_security_task_needs_registered_non_local_reviewer(self):
+        self.deliver_security_by_claude()
+        local = agent_registry.register(self.store, 'revisor-qwen', ['reviewer'], family='local-qwen')['token']
+        with self.assertRaises(ContractError):
+            self.review('revisor-qwen', local)
+        with self.assertRaises(ContractError):  # name says claude, but no family registered
+            self.review('revisor-claude', self.reviewer)
+        disguised = agent_registry.register(self.store, 'claude-opus-5-5', ['reviewer'], family='local-gemma')['token']
+        with self.assertRaises(ContractError):  # name looks Anthropic, registry says local
+            self.review('claude-opus-5-5', disguised)
+        codex = agent_registry.register(self.store, 'codex', ['reviewer'], family='codex')['token']
+        with self.assertRaises(ContractError):  # codex declared but not available yet
+            self.review('codex', codex)
+        self.assertEqual(self.call('gate_evaluate', task_id=self.task)['decision'], 'wait')
+        other = agent_registry.register(self.store, 'auditor', ['reviewer'], family='claude')['token']
+        self.review('auditor', other)  # claude reviewing claude: allowed while CROSS_FAMILY_REQUIRED is False
+        done = self.call('gate_apply', task_id=self.task)
+        self.assertEqual((done['decision'], done['task_state']), ('accept', 'completed'))
+
+    def test_forged_reviewer_family_breaks_the_signature(self):
+        self.deliver_security_by_claude()
+        other = agent_registry.register(self.store, 'auditor', ['reviewer'], family='claude')['token']
+        evidence = self.review('auditor', other)
+        forged = dict(evidence, extensions=dict(evidence['extensions'], **{roles.REVIEWER_FAMILY_KEY: 'local-qwen'}))
+        self.assertTrue(gate_signing.verify(evidence))
+        self.assertFalse(gate_signing.verify(forged))
+
+    def test_cross_family_flag_rejects_same_family_review(self):
+        self.executor = CLAUDE
+        self.deliver()
+        self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
+        agent_registry.set_family(self.store, 'revisor-claude', 'claude')
+        self.review('revisor-claude', self.reviewer)
+        self.assertEqual(self.call('gate_evaluate', task_id=self.task)['decision'], 'accept')
+        with patch.object(roles, 'CROSS_FAMILY_REQUIRED', True):
+            verdict = self.call('gate_evaluate', task_id=self.task)
+            self.assertEqual(verdict['decision'], 'wait')
+            self.assertEqual(len(verdict['rejected_reviews']), 1)
+            with self.assertRaises(ContractError):
+                self.review('revisor-claude', self.reviewer, result='fail')
+            self.assertEqual(self.call('gate_apply', task_id=self.task)['task_state'], 'validating')
+
+    def test_claude_reviewing_local_author_stays_valid_with_cross_family(self):
+        self.deliver()
+        self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
+        agent_registry.set_family(self.store, 'revisor-claude', 'claude')
+        with patch.object(roles, 'CROSS_FAMILY_REQUIRED', True):
+            self.review('revisor-claude', self.reviewer)
+            done = self.call('gate_apply', task_id=self.task)
+        self.assertEqual((done['decision'], done['task_state']), ('accept', 'completed'))
+
+    def revoke_after_review(self, change):
+        self.deliver_security_by_claude()
+        token = agent_registry.register(self.store, 'auditor', ['reviewer'], family='claude')['token']
+        self.review('auditor', token)
+        self.assertEqual(self.call('gate_evaluate', task_id=self.task)['decision'], 'accept')
+        change()
+        verdict = self.call('gate_evaluate', task_id=self.task)
+        self.assertEqual((verdict['decision'], len(verdict['rejected_reviews'])), ('wait', 1))
+        self.assertNotEqual(self.call('gate_apply', task_id=self.task)['task_state'], 'completed')
+
+    def test_regression_disabled_reviewer_stops_counting(self):
+        self.revoke_after_review(lambda: agent_registry.disable(self.store, 'auditor'))
+
+    def test_regression_demoted_reviewer_stops_counting(self):
+        self.revoke_after_review(lambda: agent_registry.set_family(self.store, 'auditor', 'local-qwen'))
+
+    def test_regression_removed_reviewer_stops_counting(self):
+        def remove():
+            with self.store.transaction() as db:
+                db.execute("DELETE FROM contract_agents WHERE agent_id='auditor'")
+        self.revoke_after_review(remove)
+
+    def test_regression_route_refuses_attempt_of_another_task(self):
+        self.deliver()
+        other = self.task
+        made = self.call('task_create', requirements=[{'id': 'r1', 'text': 'x'}],
+                         acceptance_criteria=[{'id': 'c1', 'description': 'd', 'required_evidence_kinds': ['test']}])
+        with self.assertRaises(ValueError):
+            self.call('route', task_kind='implementation', task_id=made['task_id'], attempt_id=self.attempt)
+        self.assertEqual(self.call('route', task_kind='implementation', task_id=other,
+                                   attempt_id=self.attempt)['role'], 'dev')
+
+    def test_regression_security_model_must_match_registered_family(self):
+        revision = self.admit_role_task('security')
+        token = agent_registry.register(self.store, 'claude', ['executor'], family='claude')['token']
+        for model in ('qwen3 (local)', 'qwen2.5+tools', 'Qwen2.5-Coder 14B (Q4)', 'qԝen3', '', '   ',
+                      'provider-selected', 'gpt-5-codex', 'claude-opus (local)'):
+            with self.subTest(model=model), self.assertRaises((ContractError, ValueError)):
+                self.open_with({'agent': 'claude', 'model': model}, revision, token=token)
+        self.assertEqual(self.store.get(self.task)['retry_budget']['used_attempts'], 0)
+        self.assertEqual(self.open_with({'agent': 'claude', 'model': 'claude-opus-5-5'}, revision,
+                                        token=token)['attempt']['executor']['model'], 'claude-opus-5-5')
+
+    def test_regression_subscription_needs_a_grant_for_its_own_provider(self):
+        self.use_role_task('ux')
+        owner = agent_registry.register(self.store, 'dono', ['approver'])['token']
+        self.call('budget_grant', provider='openai-api', max_tokens=1000, max_cost_micro_usd=100,
+                  expires_in_h=1, approver_id='dono', token=owner)
+        self.assertEqual(self.call('route', task_kind='implementation', task_id=self.task)['decision'], 'wait')
+        self.call('budget_grant', provider='claude', max_tokens=1, max_cost_micro_usd=1,
+                  expires_in_h=1, approver_id='dono', token=owner)
+        self.assertEqual(self.call('route', task_kind='implementation', task_id=self.task)['family'], 'claude')
+
+    def legacy_review(self):
+        """A review recorded without reviewer family (as before roles existed)."""
+        import gate_checks
+        with patch.object(gate_checks.roles, 'review_allowed', return_value=(True, '')):
+            return gate_checks.record_review(self.store, self.attempt, 'revisor-claude', 'pass', ['c1'], 'antigo')
+
+    def test_regression_legacy_review_in_security_is_revocable_and_never_counts(self):
+        self.deliver_security_by_claude()
+        ev = self.legacy_review()
+        self.assertNotIn(roles.REVIEWER_FAMILY_KEY, ev.get('extensions', {}))
+        self.assertIn(ev['id'], self.call('gate_evaluate', task_id=self.task)['rejected_reviews'])
+        agent_registry.disable(self.store, 'revisor-claude')
+        verdict = self.call('gate_evaluate', task_id=self.task)
+        self.assertEqual((verdict['decision'], verdict['rejected_reviews']), ('wait', [ev['id']]))
+
+    def test_legacy_review_in_dev_keeps_counting_after_disable(self):
+        self.deliver()
+        self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
+        self.legacy_review()
+        agent_registry.disable(self.store, 'revisor-claude')
+        self.assertEqual(self.call('gate_apply', task_id=self.task)['task_state'], 'completed')
+
+    def test_legacy_reviewer_without_family_still_works_for_dev(self):
+        self.deliver()
+        self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
+        self.review('revisor-claude', self.reviewer)
+        self.assertEqual(self.call('gate_apply', task_id=self.task)['task_state'], 'completed')
+
+    def test_route_uses_task_role_and_author_family(self):
+        self.use_role_task('ux')
+        # Regression A: subscription still needs the owner's authorization (a live budget grant).
+        self.assertEqual(self.call('route', task_kind='implementation', task_id=self.task)['decision'], 'wait')
+        owner = agent_registry.register(self.store, 'dono', ['approver'])['token']
+        self.call('budget_grant', provider='claude', max_tokens=1, max_cost_micro_usd=1,
+                  expires_in_h=1, approver_id='dono', token=owner)
+        big = self.call('route', task_kind='implementation', task_id=self.task, requirements={'tokens': 10 ** 6})
+        self.assertEqual((big['family'], big['subscription']), ('claude', True))  # token limit skipped
+        self.assertEqual(self.call('route', task_kind='implementation', role='gestor')['model'], 'qwen3.8:27b')
+        with self.assertRaises(ValueError):
+            self.call('route', task_kind='implementation', task_id=str(uuid.uuid4()))
+        with self.assertRaises(ValueError):  # explicit role must match the stored one
+            self.call('route', task_kind='implementation', task_id=self.task, role='gestor')
+        self.assertEqual(self.call('route', task_kind='implementation', task_id=self.task, role='ux')['role'], 'ux')
+        with self.assertRaises(ValueError):  # revisor needs the attempt to know the author family
+            self.call('route', task_kind='implementation', role='revisor')
+        for bad in (['x'], 1, {'a': 1}):
+            with self.assertRaises(ValueError):
+                self.call('route', task_kind='implementation', role='revisor', attempt_id=bad)
+            with self.assertRaises(ValueError):
+                self.call('route', task_kind='implementation', task_id=bad)
+        self.deliver()  # authored by Hermes (local-qwen)
+        pick = self.call('route', task_kind='implementation', role='revisor', attempt_id=self.attempt)
+        self.assertEqual((pick['family'], pick['cross_family']), ('claude', True))
+
+    def handoff(self, chain):
+        return self.call('handoff_check', task_id=self.task, chain=chain, request_id=str(uuid.uuid4()),
+                         input_digest=DIGEST, signal_text='Error: rate limit exceeded, try again in 5 minutes',
+                         fallback_context={'objective': 'o', 'completed': [], 'pending': ['x'],
+                                           'constraints': [], 'artifact_ids': []})
+
+    def test_handoff_skips_forbidden_authors_and_escalates_for_security(self):
+        revision = self.admit_role_task('security')
+        token = agent_registry.register(self.store, 'claude', ['executor'], family='claude')['token']
+        self.open_with(CLAUDE, revision, token=token)
+        result = self.handoff([HERMES, {'agent': 'x', 'model': 'gpt-oss:20b'}, {'agent': 'outro', 'model': 'claude-opus'}])
+        self.assertEqual((result['action'], result['attempt']), ('escalate', None))
+
+    def test_handoff_for_dev_still_moves_to_next_executor(self):
+        self.call('task_admit', task_id=self.task, expected_revision=2, request_id=str(uuid.uuid4()))
+        self.open_with(HERMES, self.store.get(self.task)['revision'])
+        result = self.handoff([HERMES, {'agent': 'hermes', 'model': 'qwen2.5-coder:14b'}])
+        self.assertEqual((result['action'], result['attempt']['executor']['model']), ('replace', 'qwen2.5-coder:14b'))
 
     def test_cli_reports_engine_errors_as_json_with_exit_one(self):
         with patch.object(fabrica, 'call', return_value={'error': 'motor: retry budget exhausted'}), \

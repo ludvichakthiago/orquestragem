@@ -10,10 +10,11 @@ import uuid
 
 try:
     from .contracts import ContractError
-    from . import checkpoints
+    from . import checkpoints, roles
 except ImportError:
     from contracts import ContractError
     import checkpoints
+    import roles
 
 OPEN_STATES = {'prepared', 'dispatched', 'running', 'unknown', 'reported'}
 LIVE_STATES = {'dispatched', 'running'}
@@ -54,8 +55,11 @@ def _same_request(attempt, task_id, executor, input_digest):
 
 
 def open_attempt(store, project_id, task_id, *, executor, request_id, input_digest,
-                 expected_task_revision, conn=None):
+                 expected_task_revision, verified_family=None, conn=None):
     """Create one prepared Attempt for a running task and consume one retry.
+
+    verified_family is the registry family of an executor the caller AUTHENTICATED; it is kept in
+    the Attempt and is mandatory for security tasks (a declared name is never enough there).
 
     Replay with the same request_id returns the original Attempt without
     consuming budget. A different request under the same key is refused.
@@ -74,6 +78,21 @@ def open_attempt(store, project_id, task_id, *, executor, request_id, input_dige
                 return {'attempt': previous, 'task_revision': task['revision'], 'replay': True}
         if task['state'] != 'running':
             raise ContractError('attempts require an admitted running task')
+        if not isinstance(executor, dict):
+            raise ContractError('executor must be an object')
+        roles.check_family(verified_family)
+        declared = roles.family_of(executor.get('agent'), executor.get('model'))
+        ok, why = roles.author_allowed(roles.role_of(task),
+                                       verified_family if verified_family is not None else declared,
+                                       verified=verified_family is not None)
+        if ok and roles.role_of(task) == 'security' and not roles.security_model_matches(
+                executor.get('model'), verified_family):
+            ok, why = False, 'security model must classify exactly as the registered executor family'
+        if ok and verified_family is not None and declared in roles.LOCAL_FAMILIES \
+                and verified_family not in roles.LOCAL_FAMILIES:
+            ok, why = False, 'declared model is local but the registered family is not'
+        if not ok:
+            raise ContractError(why)
         if task['revision'] != expected_task_revision:
             raise ContractError('task revision conflict')
         existing = _attempts(catalog, task_id)
@@ -90,7 +109,9 @@ def open_attempt(store, project_id, task_id, *, executor, request_id, input_dige
             schema_version=1, id=str(uuid.uuid4()), project_id=project_id, created_at=_now(),
             task_id=task_id, number=number, executor=dict(executor), state='prepared',
             fencing_token=0, idempotency_key=request_id, input_digest=input_digest,
-            provider_refs={}, revision=1), conn=db)
+            provider_refs={}, revision=1,
+            **({'extensions': {roles.EXECUTOR_FAMILY_KEY: verified_family}} if verified_family else {})),
+            conn=db)
         return {'attempt': attempt, 'task_revision': task['revision'], 'replay': False}
 
 
@@ -198,7 +219,7 @@ def pending_effects(store, attempt_id, *, conn=None):
 
 
 def replace_executor(store, project_id, task_id, *, new_executor, request_id, reason,
-                     input_digest, fallback_context=None, conn=None):
+                     input_digest, fallback_context=None, verified_family=None, conn=None):
     """Continue a task on another agent/model, e.g. after quota exhaustion.
 
     One transaction: cancel the open Attempt, open the next one and carry the
@@ -231,7 +252,8 @@ def replace_executor(store, project_id, task_id, *, new_executor, request_id, re
         store.transition('Attempt', old['id'], 'cancelled', old['revision'], reason=reason,
                          reconciliation=reason, conn=db)
         opened = open_attempt(store, project_id, task_id, executor=new_executor, request_id=request_id,
-                              input_digest=input_digest, expected_task_revision=task['revision'], conn=db)
+                              input_digest=input_digest, expected_task_revision=task['revision'],
+                              verified_family=verified_family, conn=db)
         checkpoints.save(store, opened['attempt']['id'], context,
                          expected_revision=opened['attempt']['revision'], conn=db)
         opened['attempt'] = store.get(opened['attempt']['id'], db)
