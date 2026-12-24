@@ -1,13 +1,13 @@
 ---
 name: fabrica-motor
-description: Conduz uma tarefa pelo motor Orquestragem (criacao, admissao, Attempt, worktree, entregavel e testes; a revisao independente e o quality gate ficam com outro agente). Use para qualquer tarefa que precise de entrega verificada ou troca de agente.
-version: 1.2.0
+description: Como gestor, divide o pedido do dono em tarefas do motor Orquestragem (criacao, plano, admissao) e DELEGA a execucao com dispatch; o executor do papel trabalha no worktree e a revisao independente e o quality gate ficam com outro agente. Use para qualquer tarefa que precise de entrega verificada ou troca de agente.
+version: 1.4.0
 platforms: [windows]
 ---
 
 # Fabrica: motor Orquestragem
 
-O motor e a fonte de verdade. Voce decide e delega; ele guarda estado, permissoes e validacao. `worker_done`, "terminei" ou um relatorio seu NUNCA concluem uma tarefa: so o quality gate conclui.
+O motor e a fonte de verdade. Voce decide e delega; ele guarda estado, permissoes e validacao. Voce NAO edita codigo nem abre Attempt/worktree: quem executa e o executor que o `dispatch` escolhe pelo papel. `worker_done`, "terminei" ou um relatorio seu NUNCA concluem uma tarefa: so o quality gate conclui.
 
 Como gestor, rode com o modelo `qwen3.8:27b`.
 
@@ -29,6 +29,8 @@ Todos imprimem um JSON. Erro vem como `{"error": ...}`: leia a mensagem e aja, n
 - `python -I -B scripts/fabrica.py route --task ID` (ou `--role PAPEL`, `--mechanical`, `--attempt ID` para revisor) diz qual modelo ou agente usar. `wait` significa sem vaga local ou sem orcamento externo autorizado: nao troque por outro modelo.
 - `python -I -B scripts/fabrica.py plan` mostra tarefas prontas, esperando e a capacidade.
 - `python -I -B scripts/fabrica.py admit --task ID --revision N` reserva a vaga (use a `revision` atual). Guarde o `request_id`.
+- `python -I -B scripts/fabrica.py gpu-release --model qwen3.8:27b` descarrega o SEU modelo (`keep_alive=0`) para o coder local caber na GPU. So aceita o modelo do gestor; nunca descarregue outro modelo.
+- `python -I -B scripts/fabrica.py dispatch --task ID` entrega a tarefa admitida ao executor do papel: o motor roda `route`, abre o Attempt e o worktree e chama o adaptador. Acrescente `--mechanical` so quando a tarefa dev for mecanica (vai para o `qwen2.5-coder:14b` local) e `--context CAMINHO` (ate 8) com os arquivos que o executor local precisa ler. `--once` despacha a primeira tarefa admitida; `--pending` lista as que aguardam executor externo. Para security passe `--token-file` e `--model` com o nome exato do modelo claude.
 - `python -I -B scripts/fabrica.py open --task ID --revision N --agent NOME --model MODELO --prompt-file ARQ` abre o Attempt (consome 1 tentativa).
 - `python -I -B scripts/fabrica.py worktree --task ID --number N` cria o worktree isolado. Edite SO nele e faca `git commit` la.
 - `python -I -B scripts/fabrica.py confirm --attempt ID --ref orca_session_id=SESSAO` depois que o provedor aceitou o trabalho.
@@ -40,20 +42,25 @@ Todos imprimem um JSON. Erro vem como `{"error": ...}`: leia a mensagem e aja, n
 
 Criterios sempre entre aspas simples: `'c1|Testes passam|test'`. Sem aspas o `|` vira pipe no bash e quebra o comando.
 
-## Ordem
+## Ordem (voce e o gestor)
 
-1. `create`
-2. `plan`
-3. `admit --revision <atual>`
-4. `route --task ID`, depois `open` com o agente e o modelo indicados
-5. `worktree`
-6. editar apenas no worktree
-7. `git commit` no worktree
-8. `confirm`
-9. `report`
-10. `snapshot`
-11. `check --profile tests --criteria c1`
-12. PARE. A revisao (`review`) e o `gate-apply` sao feitos por um agente independente, nunca pelo Hermes.
+1. Divida o pedido do dono em tarefas pequenas, cada uma com criterios e um papel (`dev`, `security`, `ux`).
+2. `create` para cada tarefa
+3. `plan`
+4. `admit --revision <atual>`
+5. Tarefa dev mecanica (vai para o coder local): rode `gpu-release --model qwen3.8:27b` para soltar a GPU antes do dispatch. O motor so carrega o coder com o bastao da GPU e o descarrega ao terminar se foi ele que carregou.
+6. `dispatch --task ID` (com `--mechanical` e `--context` quando couber). Voce para aqui: nao edite codigo, nao rode `open`, `worktree`, `confirm`, `report`, `snapshot` nem `check` por conta propria. Depois do admit/dispatch, solte a GPU (`gpu-release`) se ainda estiver com o modelo carregado.
+7. Leia o JSON do `dispatch` e acompanhe o estado:
+   - `reported`: o executor local ja commitou, reportou, registrou o entregavel e rodou o check. Falta a revisao independente.
+   - `awaiting_external`: o brief foi escrito ao lado do worktree e o evento esta no outbox; uma sessao Claude Code/Orca executa e faz `report`, `snapshot` e `check`. Veja com `dispatch --pending`.
+   - `wait`: sem vaga local, bastao da GPU ocupado, sem capacidade medida para carregar o modelo, Ollama fora ou sem autorizacao externa. Nenhuma tentativa e gasta. Nao troque de modelo; solte a GPU (`gpu-release`) ou tente depois.
+   - `refused` com `crlf_unsupported`: arquivo com CRLF nao vai para o coder local. Despache sem `--mechanical` (claude). Nenhuma tentativa e gasta.
+   - `repair`: o diff do executor foi recusado; a tarefa voltou a `ready` com evidencia. Rode `admit` e `dispatch` de novo.
+   - `escalate`: caminho inseguro, timeout ou erro do executor; a tarefa ficou `blocked`. Informe o dono com o arquivo de evidencia.
+8. `gate-eval --task ID` para acompanhar. A revisao (`review`) e o `gate-apply` sao de um agente independente (hoje `claude-revisor`), nunca do Hermes nem do executor. Trabalho de modelo local so e revisado por familia nao local registrada.
+9. Informe o dono com o veredito e as evidencias.
+
+Os comandos `route`, `open`, `worktree`, `confirm`, `report`, `snapshot` e `check` continuam existindo para o executor externo (que segue o brief) e para depuracao.
 
 ## Decisoes do gate (informadas pelo revisor)
 
@@ -68,6 +75,7 @@ Criterios sempre entre aspas simples: `'c1|Testes passam|test'`. Sem aspas o `|`
 ## Regras
 
 - Nunca rode `review` nem `gate-apply`. Nunca revise o proprio trabalho.
+- Como gestor, nunca edite arquivos do projeto: crie, admita e despache.
 - Nunca rode a suite completa com timeout curto; use o comando `check`.
 - Nunca peca, mostre ou grave tokens. O token de revisor fica em arquivo do dono.
 - Efeito externo incerto (push, deploy) nao se repete: o motor recusa a troca de executor ate reconciliar.

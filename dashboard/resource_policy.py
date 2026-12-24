@@ -92,22 +92,7 @@ def reserve(store, project_id, attempt_id, request_id, *, model, tokens, limits=
             if prior[0] != request:
                 raise ContractError('request_id already used with different arguments')
             return _receipt(prior[1:], replay=True)
-        if tokens > lim['tokens_per_task']:
-            raise ContractError('tokens exceed per-task limit of %d' % lim['tokens_per_task'])
-        active = db.execute("SELECT attempt_id, model, vram_mb, ram_mb FROM contract_resources "
-                            "WHERE status='active'").fetchall()
-        if any(row[0] == attempt_id for row in active):
-            raise ContractError('attempt already holds an active reservation')
-        local = [r for r in active if r[2] > 0]
-        if heavy and local:
-            raise ContractError('heavy model needs exclusive GPU; another local model is reserved')
-        if vram > 0 and any(profile(r[1])[2] for r in local):
-            raise ContractError('a heavy model is reserved; local models must wait')
-        max_vram, max_ram = usable(lim)
-        if sum(r[2] for r in active) + vram > max_vram:
-            raise ContractError('VRAM limit exceeded: %d MB usable' % max_vram)
-        if sum(r[3] for r in active) + ram > max_ram:
-            raise ContractError('RAM limit exceeded: %d MB usable' % max_ram)
+        _admissible(db, model, tokens, lim, attempt_id)
         created = _now()
         db.execute('INSERT INTO contract_resources(request_id, project_id, attempt_id, model, '
                    "vram_mb, ram_mb, tokens, tokens_used, status, request, created_at) "
@@ -116,6 +101,38 @@ def reserve(store, project_id, attempt_id, request_id, *, model, tokens, limits=
         row = db.execute('SELECT ' + COLS + ' FROM contract_resources WHERE request_id=?',
                          (request_id,)).fetchone()
         return _receipt(row)
+
+
+def _admissible(db, model, tokens, lim, attempt_id=None):
+    """The checks reserve() enforces, without writing anything."""
+    vram, ram, heavy = profile(model)
+    if tokens > lim['tokens_per_task']:
+        raise ContractError('tokens exceed per-task limit of %d' % lim['tokens_per_task'])
+    active = db.execute("SELECT attempt_id, model, vram_mb, ram_mb FROM contract_resources "
+                        "WHERE status='active'").fetchall()
+    if attempt_id is not None and any(row[0] == attempt_id for row in active):
+        raise ContractError('attempt already holds an active reservation')
+    local = [r for r in active if r[2] > 0]
+    if heavy and local:
+        raise ContractError('heavy model needs exclusive GPU; another local model is reserved')
+    if vram > 0 and any(profile(r[1])[2] for r in local):
+        raise ContractError('a heavy model is reserved; local models must wait')
+    max_vram, max_ram = usable(lim)
+    if sum(r[2] for r in active) + vram > max_vram:
+        raise ContractError('VRAM limit exceeded: %d MB usable' % max_vram)
+    if sum(r[3] for r in active) + ram > max_ram:
+        raise ContractError('RAM limit exceeded: %d MB usable' % max_ram)
+
+
+def preflight(store, model, tokens, *, limits=None, conn=None):
+    """Would reserve() accept this now? Raises the same ContractError; writes nothing. Lets a caller
+    answer 'wait' before opening an Attempt (an opened Attempt always consumes the retry budget)."""
+    _text(model, 'model')
+    if type(tokens) is not int or tokens <= 0:
+        raise ContractError('tokens must be a positive integer')
+    with _scope(store, conn) as db:
+        _ensure(db)
+        _admissible(db, model, tokens, _limits(limits))
 
 
 def release(store, attempt_id, *, conn=None):
@@ -159,3 +176,49 @@ def charge_tokens(store, attempt_id, tokens, *, conn=None):
                    (used, row[0]))
         return {'attempt_id': attempt_id, 'tokens': row[1], 'tokens_used': used,
                 'remaining': row[1] - used, 'warn': used >= WARN_RATIO * row[1]}
+
+
+# GPU baton: one row, fenced. Only the holder of the baton may load a local executor model; every
+# acquisition increments the token, so a stale holder can never release (or act for) a newer one.
+_LIVE_HOLDER = {'prepared', 'dispatched', 'running'}
+
+
+def _gpu_table(conn):
+    conn.execute('CREATE TABLE IF NOT EXISTS gpu_owner(id INTEGER PRIMARY KEY CHECK(id=1), holder TEXT, '
+                 'model TEXT, token INTEGER NOT NULL, acquired_at TEXT)')
+    conn.execute('INSERT OR IGNORE INTO gpu_owner(id, holder, model, token, acquired_at) '
+                 'VALUES(1, NULL, NULL, 0, NULL)')
+
+
+def gpu_owner(store, *, conn=None):
+    with _scope(store, conn) as db:
+        _gpu_table(db)
+        holder, model, token, at = db.execute('SELECT holder, model, token, acquired_at FROM gpu_owner').fetchone()
+        return {'holder': holder, 'model': model, 'token': token, 'acquired_at': at}
+
+
+def gpu_acquire(store, holder, model, *, conn=None):
+    """Take the baton for an Attempt (holder = attempt id). A holder whose Attempt is no longer live
+    (finished, failed, cancelled or missing) is stale and is taken over. Busy => ContractError."""
+    _text(holder, 'holder')
+    _text(model, 'model')
+    with _scope(store, conn) as db:
+        _gpu_table(db)
+        current, token = db.execute('SELECT holder, token FROM gpu_owner').fetchone()
+        if current == holder:
+            return gpu_owner(store, conn=db)
+        if current is not None:
+            entry = store.catalog(db).get(current)
+            if entry and entry['kind'] == 'Attempt' and entry['data']['state'] in _LIVE_HOLDER:
+                raise ContractError('gpu baton held by attempt %s' % current)
+        db.execute('UPDATE gpu_owner SET holder=?, model=?, token=?, acquired_at=? WHERE id=1',
+                   (holder, model, token + 1, _now()))
+        return gpu_owner(store, conn=db)
+
+
+def gpu_release(store, holder, token, *, conn=None):
+    """Release only with the current holder AND token; returns True if released."""
+    with _scope(store, conn) as db:
+        _gpu_table(db)
+        return db.execute('UPDATE gpu_owner SET holder=NULL, model=NULL, acquired_at=NULL '
+                          'WHERE id=1 AND holder=? AND token=?', (holder, token)).rowcount == 1

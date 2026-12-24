@@ -60,13 +60,13 @@ def reset_cache():
 SIGNED_EXTENSIONS = ('fabrica:reviewer_family',)
 
 
-def sign(evidence, key=None):
+def sign(evidence, key=None, *, domain=DOMAIN):
     body = {k: v for k, v in evidence.items() if k != 'extensions'}
     covered = {k: v for k, v in (evidence.get('extensions') or {}).items() if k in SIGNED_EXTENSIONS}
     if covered:
         body['extensions'] = covered
     data = json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-    return hmac.new(key or default_key(), DOMAIN + data, hashlib.sha256).hexdigest()
+    return hmac.new(key or default_key(), domain + data, hashlib.sha256).hexdigest()
 
 
 def attach(evidence, key=None):
@@ -81,5 +81,28 @@ def verify(evidence, key=None):
         return False
     try:
         return hmac.compare_digest(sig, sign(evidence, key))
+    except (OSError, ValueError):
+        return False
+
+
+# Owner Approvals use the same key under their own domain, so an Evidence signature never
+# verifies as an Approval (and vice versa). Limit: any process of the SAME Windows user can read
+# the key file; real isolation needs the agents under another Windows account (see roadmap).
+APPROVAL_DOMAIN = b'orquestragem.owner.approval.v1\n'
+
+
+def attach_approval(approval, key=None):
+    signed = dict(approval)
+    signed['extensions'] = dict(approval.get('extensions') or {}) | {
+        SIG_FIELD: sign(approval, key, domain=APPROVAL_DOMAIN)}
+    return signed
+
+
+def verify_approval(approval, key=None):
+    sig = (approval.get('extensions') or {}).get(SIG_FIELD)
+    if type(sig) is not str:
+        return False
+    try:
+        return hmac.compare_digest(sig, sign(approval, key, domain=APPROVAL_DOMAIN))
     except (OSError, ValueError):
         return False

@@ -40,7 +40,11 @@ def _tasks(store, project_id):
                     groups[name].append({'id': short(task['id']), 'full_id': task['id'], 'kind': task['kind'],
                                          'role': roles.role_of(task),
                                          'state': task['state'], 'attempts_used': budget_['used_attempts'],
-                                         'attempts_max': budget_['max_attempts']})
+                                         'attempts_max': budget_['max_attempts'],
+                                         'deps': [short(d['task_id']) for d in task.get('dependencies') or []
+                                                  if isinstance(d, dict) and d.get('task_id')],
+                                         'parent': short(task['parent_task_id']) if task.get('parent_task_id')
+                                         else None})
     return groups, counts, [t['id'] for t in items]
 
 
@@ -71,8 +75,12 @@ def _budget(store, project_id):
                'remaining_tokens': g['remaining_tokens'], 'max_cost_micro_usd': g['max_cost_micro_usd'],
                'used_cost_micro_usd': g['used_cost_micro_usd'], 'expires_at': g['expires_at'],
                'active': g['active']} for g in status['grants']]
+    # Autorizacoes de assinatura: so familia, escopo e data. Sem ids internos.
+    subs = [{'provider': s['provider'], 'scope': 'all' if s['project_id'] == budget.ALL_PROJECTS else 'project',
+             'since': s['created_at']} for s in status.get('subscriptions', []) if s.get('active', True)]
     return {'grants': grants, 'active_grants': sum(1 for g in grants if g['active']),
-            'denied': sum(1 for a in status['audit'] if 'den' in str(a['event']).lower())}
+            'denied': sum(1 for a in status['audit'] if 'den' in str(a['event']).lower()),
+            'subscriptions': subs}
 
 
 def _incidents(store, project_id):
@@ -100,6 +108,10 @@ def _verdicts(store, project_id, groups):
     out = {}
     for name in ('running', 'escalated', 'completed'):
         for task in groups[name]:
+            if task['state'] == 'completed':
+                # Only the gate completes tasks; a live evaluate() of a finished task reads 'not_ready'.
+                out[task['id']] = {'decision': 'completed', 'failed': 0}
+                continue
             try:
                 v = quality_gate.evaluate(store, project_id, task['full_id'])
                 out[task['id']] = {'decision': v['decision'], 'failed': len(v.get('failed') or [])}

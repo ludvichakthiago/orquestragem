@@ -14,10 +14,10 @@ import re
 import secrets
 
 try:
-    from .contracts import ContractError, actor_key
+    from .contracts import ContractError, actor_key, RESERVED_ACTORS
     from . import roles as roles_
 except ImportError:
-    from contracts import ContractError, actor_key
+    from contracts import ContractError, actor_key, RESERVED_ACTORS
     import roles as roles_
 
 ROLES = frozenset({'executor', 'reviewer', 'approver'})
@@ -81,8 +81,13 @@ def _family(family):
         raise ContractError(str(exc)) from None
 
 
+RESERVED = RESERVED_ACTORS  # actor of the owner's panel Approvals (painel_acoes)
+
+
 def register(store, agent_id, roles, *, family=None, conn=None):
     key, role_list, family = _key(agent_id), _roles(roles), _family(family)
+    if key in RESERVED:
+        raise ContractError('agent_id is reserved for the owner')
     token, salt = secrets.token_urlsafe(32), os.urandom(16)
     with _scope(store, conn) as c:
         _ensure(c)

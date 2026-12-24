@@ -20,6 +20,8 @@ Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
 | `create` | cria uma tarefa pronta com requisitos e criterios (cada criterio exige tipos de evidencia); `--role` define o papel (padrao `dev`) |
 | `route` | consulta qual modelo ou agente executa um papel (somente leitura) |
 | `admit` | reserva a vaga de uma tarefa pronta |
+| `gpu-release` | o gestor descarrega o proprio modelo (`keep_alive=0`) para liberar a GPU ao coder local; recusa qualquer outro modelo |
+| `dispatch` | o motor entrega a tarefa admitida ao executor do papel: local (Ollama, diff conferido, commit, report, snapshot e check) ou externo (brief ao lado do worktree e evento no outbox); `--once` e `--pending` |
 | `open` | abre o Attempt da tarefa admitida |
 | `worktree` | cria o worktree isolado do Attempt |
 | `confirm` | confirma o despacho com as referencias do provedor |
@@ -31,7 +33,7 @@ Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
 | `gate-apply` | aplica o veredito: conclui, repara ou escala |
 | `handoff` | troca o executor se houver sinal de cota ou lease expirada |
 
-Ordem: create, plan, admit, open, worktree, trabalho e commit, confirm, report, snapshot, check, review, gate-apply.
+Ordem do gestor: create, plan, admit, dispatch; depois review (outro agente) e gate-apply. O executor externo segue o brief: trabalho e commit no worktree, report, snapshot, check. A ordem manual (open, worktree, confirm, report, snapshot, check) continua para depuracao.
 
 ## Decisoes do gate
 

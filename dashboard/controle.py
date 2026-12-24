@@ -43,6 +43,7 @@ import learning
 import medicao
 import capacity
 import regression
+import dispatcher  # roadmap 1: o motor despacha tarefas admitidas (dashboard/dispatcher.py)
 from contracts import ContractError
 
 ENGINE_OPS = ('capacity_check','rule_regression','incident_report','incident_list','rollback','rule_propose','rule_approve','rule_export','route','metrics_record','metrics_summary','budget_grant','budget_status','budget_call','context_save','context_briefing','integrate','package_build','package_approve','task_create','attempt_report','gate_snapshot','gate_check','gate_review','gate_evaluate','gate_apply','attempt_open','attempt_confirm','attempt_replace','worktree_create',
@@ -54,7 +55,7 @@ ORCA = os.environ.get("ORCA_CLI_COMMAND") or shutil.which("orca") or str(STATE.p
 GIT = shutil.which("git")
 HEAVY_MODELS = {"qwen3.8:27b"}  # ~21 GB de VRAM: roda sozinho, sob demanda.
 MODELS = {"qwen3.5:9b-hermes-fast", "gemma4:12b-worker-local", "qwen3.5:4b-worker-local", "qwen2.5-coder:14b"} | HEAVY_MODELS
-SECRET = re.compile(r"(?i)(?:github_pat_|gh[pousr]_|sk-|AKIA|xox[baprs]-)[\w-]{12,}|-----BEGIN [^-]*PRIVATE KEY|://[^/\s]+@|(?:password|passwd|senha|api_key|api-key|authorization|access_token|client_secret|token|secret)\s*['\"]?\s*[:=]\s*['\"]?\S{5,}|bearer\s+\S{6,}|[A-Za-z0-9_+/=-]{64,}")
+SECRET = re.compile(r"(?i)(?:github_pat_|gh[pousr]_|sk-|AKIA|xox[baprs]-)[\w-]{12,}|-----BEGIN [^-]*PRIVATE KEY|://[^/\s]+@|(?:password|passwd|senha|api_key|api-key|authorization|access_token|client_secret|token|secret)\s*['\"]?\s*[:=]\s*['\"]?\S{5,}|bearer\s+\S{6,}|[A-Za-z0-9_+/=-]{64,}|AIza[0-9A-Za-z_-]{30,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{4,}|(?:npm_|hf_)[A-Za-z0-9]{30,}|glpat-[\w-]{20,}|(?<![A-Za-z0-9/+=])(?=[A-Za-z0-9/+=]{0,39}[G-Zg-z/+])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])")
 LOCK = threading.RLock()
 LOCAL = {}
 PENDING = set()
@@ -825,6 +826,9 @@ def control(req):
         return task_admission.admit(contract_runtime.store(BOOK),project_id,
             req.get('task_id'),expected_revision=req.get('expected_revision'),
             request_id=req.get('request_id'),max_parallel=1)
+    if op in dispatcher.OPS:  # mesmas acoes validadas do motor; o dispatcher nunca revisa
+        return dispatcher.control(folder,op,req,engine=lambda o,r: engine(folder,o,r),
+                                  store=contract_runtime.store(BOOK),state=STATE)
     if op in ENGINE_OPS:
         return engine(folder,op,req)
     if op=='send':

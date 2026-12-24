@@ -35,6 +35,7 @@ from github_login import get_login_status, handle_login
 import controle
 import contract_runtime
 import fabrica_status
+import painel_acoes
 import saude
 from contracts import ContractError
 
@@ -277,8 +278,10 @@ class Handler(BaseHTTPRequestHandler):
                          "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         super().end_headers()
 
-    def respond(self, body, content_type, status):
+    def respond(self, body, content_type, status, extra=()):
         self.send_response(status)
+        for name, value in extra:
+            self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -300,6 +303,47 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.send_json({"error": "Fábrica indisponível."}, 503)
 
+    def send_fabrica_task(self):
+        """Read-only task detail (gate reasons, evidence, attempts); same local guard as /api/fabrica."""
+        query = urllib.parse.parse_qs(self.path.partition("?")[2])
+        try:
+            self.send_json(painel_acoes.detail((query.get("project") or [ROOT.name])[0],
+                                               (query.get("task") or [""])[0]))
+        except ContractError:
+            self.send_json({"error": "Fábrica indisponível."}, 503)
+        except ValueError as exc:
+            self.send_json({"error": str(exc) if str(exc) in ("Projeto inválido.", "Tarefa inválida.")
+                            else "Dados inválidos."}, 400)
+        except Exception:
+            self.send_json({"error": "Fábrica indisponível."}, 503)
+
+    def owner_action(self):
+        """Owner-only writes: local guard + X-Painel + JSON, then Windows Hello (painel_acoes)."""
+        if (not self.local_request(post=True) or self.headers.get_all("X-Painel") != ["1"]
+                or "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1
+                or self.headers.get_content_type() != "application/json"):
+            return self.send_json({"error": "Origem ou cabeçalho inválido."}, 403)
+        try:
+            self.connection.settimeout(190)  # the Windows Hello prompt waits for the owner
+            n = int(self.headers["Content-Length"])
+            if not 0 < n <= 2000:
+                return self.send_json({"error": "Tamanho não permitido."}, 413)
+            payload = self.rfile.read(n)
+            if len(payload) != n:
+                raise ValueError()
+            token = painel_acoes.session_token(self.headers.get_all("Cookie", []))
+            if token is None:
+                return self.send_json({"error": painel_acoes.MESSAGES["session"]}, 403)
+            return self.send_json(painel_acoes.post(self.path, json.loads(payload), token))
+        except ContractError as exc:
+            return self.send_json({"error": "motor: " + str(exc)[:300]}, 409)
+        except ValueError as exc:
+            msg = str(exc) if type(exc) is ValueError and str(exc).startswith(
+                ("Projeto ", "Tarefa ", "Operação ", "Aguarde", "Confirmação ", "Windows Hello", "Muitos ", "Dados ", "Sessão ")) else "Dados inválidos."
+            return self.send_json({"error": msg}, 400)
+        except Exception:
+            return self.send_json({"error": "Fábrica indisponível."}, 503)
+
     def local_request(self, post=False):
         origins = self.headers.get_all("Origin", [])
         return (self.headers.get_all("Host") == [ADDRESS]
@@ -314,7 +358,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_request() and not navigation:
             self.send_json({"error": "forbidden"}, 403)
         elif self.path in ("/", "/dashboard.html"):
-            self.respond((ROOT / "dashboard.html").read_bytes(), "text/html; charset=utf-8", 200)
+            # A document navigation opens a page session for owner decisions (painel_acoes).
+            extra = []
+            if navigation:
+                current = painel_acoes.session_token(self.headers.get_all("Cookie", []))
+                token, new = painel_acoes.PROOF.mint(None if current is painel_acoes.DUPLICATE else current)
+                extra.append(("Set-Cookie", painel_acoes.legacy_cookie_clear()))
+                if new:
+                    extra.append(("Set-Cookie", painel_acoes.cookie_header(token)))
+            self.respond((ROOT / "dashboard.html").read_bytes(), "text/html; charset=utf-8", 200, extra)
         elif self.path == "/api/health":
             self.send_json(saude.snapshot())
         elif self.path == "/api/status":
@@ -324,10 +376,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Status indisponível."}, 503)
         elif self.path.split("?", 1)[0] == "/api/fabrica":
             self.send_fabrica()
+        elif self.path.split("?", 1)[0] == "/api/fabrica/tarefa":
+            self.send_fabrica_task()
         else:
             self.send_json({"error": "not_found"}, 404)
 
     def do_POST(self):
+        if self.path in painel_acoes.POST_PATHS:
+            return self.owner_action()
         if self.path in ("/api/control", "/api/vision"):
             if (not self.local_request(post=True) or self.headers.get_all("X-Painel") != ["1"]
                     or "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1):

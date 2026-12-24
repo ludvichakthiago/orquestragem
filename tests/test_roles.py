@@ -96,7 +96,11 @@ class FamilyTests(unittest.TestCase):
         self.assertIs(roles.CROSS_FAMILY_REQUIRED, False)
         self.assertTrue(roles.review_allowed('dev', 'claude', 'claude')[0])
         self.assertTrue(roles.review_allowed('dev', 'local-qwen', 'claude')[0])
-        self.assertTrue(roles.review_allowed('dev', 'local-qwen', None)[0])
+        # Local author: reviewer must be a registered non-local family, even without cross-family.
+        self.assertFalse(roles.review_allowed('dev', 'local-qwen', None)[0])
+        self.assertFalse(roles.review_allowed('dev', 'local-qwen', 'local-qwen')[0])
+        self.assertFalse(roles.review_allowed('ux', 'local-gemma', 'local-other')[0])
+        self.assertTrue(roles.review_allowed('dev', 'claude', None)[0])
 
     def test_cross_family_on_requires_different_known_family(self):
         with patch.object(roles, 'CROSS_FAMILY_REQUIRED', True):

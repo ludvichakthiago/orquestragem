@@ -128,6 +128,19 @@ class FabricaStatusTests(unittest.TestCase):
         self.assertNotIn(owner['agent_id'], text)
         self.assertNotIn('approver_id', text)
 
+    def test_tasks_expose_short_dependency_links(self):
+        tid = self.new_task('proja')
+        t = self.snap()['tasks']['ready'][0]
+        self.assertEqual((t['id'], t['deps'], t['parent']), (tid[:8], [], None))
+
+    def test_budget_lists_subscriptions_without_ids(self):
+        sub = budget.allow_subscription(self.store, 'claude')
+        b = self.snap()['budget']
+        self.assertEqual([(x['provider'], x['scope']) for x in b['subscriptions']], [('claude', 'all')])
+        self.assertNotIn('id', b['subscriptions'][0])
+        budget.revoke_subscription(self.store, 'claude')
+        self.assertEqual(self.snap()['budget']['subscriptions'], [])
+
     def test_open_incidents_listed_per_project(self):
         d = hashlib.sha256(b'x').hexdigest()
         incidents.report_incident(self.store, self.pid['proja'], 'monitor', 'high', 'falha de teste', d, str(uuid.uuid4()))

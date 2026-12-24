@@ -4,8 +4,11 @@ Fala somente com o painel local (127.0.0.1:8765). O stdout e sempre um unico JSO
 no JSON como {"error": ...} com codigo de saida 1. Tokens de agente vem de arquivo, nunca de
 argumento, e nunca sao impressos.
 
-Fluxo: plan -> admit -> open -> worktree -> (trabalho no worktree, commit) -> confirm ->
-snapshot -> check -> review (outro agente) -> gate-apply.  Use --help em cada comando.
+Fluxo do gestor: create -> plan -> admit -> dispatch. O dispatch roteia pelo papel, abre o Attempt e
+o worktree e entrega ao executor (local: Ollama + diff + commit + confirm/report/snapshot/check;
+externo: brief + outbox, o executor faz report/snapshot/check). Depois: review (outro agente) ->
+gate-apply. Os comandos open/worktree/confirm/... continuam para o executor externo e para depuracao.
+Use --help em cada comando.
 """
 import argparse
 import hashlib
@@ -109,6 +112,24 @@ def build(args):
         return dict(base, action='gate_evaluate', task_id=args.task)
     if cmd == 'gate-apply':
         return dict(base, action='gate_apply', task_id=args.task)
+    if cmd == 'gpu-release':
+        return dict(base, action='gpu_release', model=args.model)
+    if cmd == 'dispatch':
+        if args.pending:
+            return dict(base, action='dispatch_pending')
+        body = dict(base, action='dispatch_once' if args.once else 'dispatch',
+                    mechanical=args.mechanical, complexity=args.complexity, profile=args.profile)
+        if args.task:
+            body['task_id'] = args.task
+        if args.criteria:
+            body['criteria'] = csv_list(args.criteria)
+        if args.context:
+            body['context_files'] = args.context
+        if args.model:
+            body['model'] = args.model
+        if args.token_file:  # executor externo autenticado; obrigatorio em tarefa security
+            body['token'] = read_text(args.token_file).strip()
+        return body
     if cmd == 'handoff':
         prompt = read_text(args.prompt_file) if args.prompt_file else args.prompt
         chain = [dict(zip(('agent', 'model'), item.split(':', 1))) for item in args.chain]
@@ -175,6 +196,21 @@ def parser():
     e.add_argument('--task', required=True)
     f = sub.add_parser('gate-apply', help='aplica o veredito: conclui, repara ou escala')
     f.add_argument('--task', required=True)
+    d = sub.add_parser('dispatch', help='motor despacha a tarefa admitida ao executor do papel')
+    dg = d.add_mutually_exclusive_group(required=True)
+    dg.add_argument('--task', help='tarefa admitida (running)')
+    dg.add_argument('--once', action='store_true', help='primeira tarefa admitida sem Attempt aberto')
+    dg.add_argument('--pending', action='store_true', help='lista Attempts aguardando executor externo')
+    d.add_argument('--mechanical', action='store_true', help='dev mecanico: executa no modelo local')
+    d.add_argument('--complexity', choices=['low', 'medium', 'high'], default='medium')
+    d.add_argument('--profile', default='tests', help='perfil de check do dono')
+    d.add_argument('--criteria', default='', help='criterios do check (padrao: todos)')
+    d.add_argument('--context', action='append', metavar='CAMINHO',
+                   help='arquivo do repositorio enviado ao executor local (repita, ate 8)')
+    d.add_argument('--model', help='modelo do executor externo (ex.: claude-opus-5-5)')
+    d.add_argument('--token-file', help='token do executor externo registrado (security)')
+    gr = sub.add_parser('gpu-release', help='gestor descarrega o PROPRIO modelo (keep_alive=0) e solta a GPU')
+    gr.add_argument('--model', required=True, help='somente o modelo do gestor (qwen3.8:27b)')
     h = sub.add_parser('handoff', help='troca o executor se houver sinal de cota ou lease expirada')
     h.add_argument('--task', required=True); h.add_argument('--request')
     h.add_argument('--chain', nargs='+', required=True, metavar='AGENTE:MODELO')
@@ -191,7 +227,8 @@ def main(argv=None):
     except (OSError, ValueError, KeyError) as exc:
         print(json.dumps({'error': 'argumento invalido: %s' % exc.__class__.__name__}))
         return 1
-    result = call(body)
+    # dispatch espera o modelo local (ate 600 s) e o check do dono; os outros comandos sao curtos
+    result = call(body, timeout=2400) if args.cmd == 'dispatch' else call(body)
     print(json.dumps(result, ensure_ascii=False))
     return 1 if isinstance(result, dict) and 'error' in result else 0
 

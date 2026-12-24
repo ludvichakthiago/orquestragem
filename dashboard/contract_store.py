@@ -319,3 +319,83 @@ class Store:
             raise ContractError('verified provider report evidence required')
         return self.transition('Task', task_id, 'validating', task['revision'],
                                reason=reason, reconciliation=reason, conn=conn)
+
+    OWNER_OPERATIONS = ('reopen_task', 'approve_delivery')
+    OWNER_ACTOR = 'dono-painel'        # reserved in agent_registry: no agent can carry this name
+    OWNER_DESTINATION = 'painel-local'
+    MAX_ATTEMPTS_CAP = 8
+
+    @atomic_operation
+    def owner_decision(self, task_id, approval_id, expected_revision, *, conn=None):
+        """The dedicated authorization that update() refuses: budget raise or delivery decision.
+
+        Needs a single-use, unexpired, unrevoked Approval of this very Task. It never touches
+        Evidence or the gate: reopening only grants one more attempt (blocked -> ready), and a
+        delivery decision is only recorded on a Task the quality gate already completed, for the
+        exact subject the gate accepted. The caller authenticates the owner first.
+        """
+        if conn is None:
+            with self.transaction() as own:
+                return self.owner_decision(task_id, approval_id, expected_revision, conn=own)
+        catalog = self.catalog(conn)
+        approval = catalog.get(approval_id, {})
+        task = self.get(task_id, conn)
+        if (approval.get('kind') != 'Approval' or catalog.get(task_id, {}).get('kind') != 'Task'
+                or approval['data']['task_id'] != task_id
+                or approval['data']['project_id'] != task['project_id']):
+            raise ContractError('owner decision requires an Approval of this task')
+        approval = approval['data']
+        operation = approval['operation']
+        try:
+            from . import gate_signing
+        except ImportError:
+            import gate_signing
+        if (operation.get('name') not in self.OWNER_OPERATIONS or operation.get('scope') != 'task:' + task_id
+                or operation.get('destination') != self.OWNER_DESTINATION
+                or approval.get('actor_id') != self.OWNER_ACTOR or 'revoked_at' in approval):
+            raise ContractError('approval does not authorize this owner decision')
+        if not gate_signing.verify_approval(approval):  # rows forged in SQLite carry no valid HMAC
+            raise ContractError('owner approval signature invalid')
+        if datetime.fromisoformat(approval['expires_at'].replace('Z', '+00:00')) <= datetime.now(timezone.utc):
+            raise ContractError('approval expired')
+        if task['revision'] != expected_revision:
+            raise ContractError('revision conflict')
+        conn.execute('CREATE TABLE IF NOT EXISTS contract_owner_decisions(approval_id TEXT PRIMARY KEY, '
+                     'task_id TEXT NOT NULL, operation TEXT NOT NULL, created_at TEXT NOT NULL)')
+        try:
+            conn.execute('INSERT INTO contract_owner_decisions VALUES(?,?,?,?)',
+                         (approval_id, task_id, operation['name'],
+                          datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')))
+        except sqlite3.IntegrityError:
+            raise ContractError('approval already used') from None
+        budget = task['retry_budget']
+        if operation['name'] == 'reopen_task':
+            if (approval['decision'] != 'approved' or task['state'] != 'blocked'
+                    or budget['used_attempts'] < budget['max_attempts']
+                    or budget['max_attempts'] >= self.MAX_ATTEMPTS_CAP):
+                raise ContractError('reopen needs a blocked task with its retry budget spent')
+            value = dict(task, revision=task['revision'] + 1,
+                         retry_budget=dict(budget, max_attempts=budget['max_attempts'] + 1))
+        else:
+            basis = self.acceptances(task_id, conn)
+            if (task['state'] != 'completed' or task['delivery_decision'] != 'pending' or not basis
+                    or basis[-1]['basis'].get('subject_id') != approval['subject_ref']):
+                raise ContractError('delivery decision needs a task completed by the quality gate')
+            value = dict(task, revision=task['revision'] + 1, delivery_decision=approval['decision'],
+                         delivery_approval_ref=approval_id)
+        catalog.pop(task_id)
+        value = validate('Task', value, catalog)
+        count = conn.execute('UPDATE contract_objects SET revision=?,data=? WHERE id=? AND revision=?',
+                             (value['revision'], encode(value), task_id, expected_revision)).rowcount
+        if count != 1:
+            raise ContractError('revision conflict')
+        if operation['name'] == 'reopen_task':
+            why = 'dono reabriu: aprovacao ' + approval_id[:8]
+            # Like a gate repair: the escalated (reported) attempt fails so a new one can open.
+            for entry in catalog.values():
+                if (entry['kind'] == 'Attempt' and entry['data']['task_id'] == task_id
+                        and entry['data']['state'] == 'reported'):
+                    self.transition('Attempt', entry['data']['id'], 'failed', entry['data']['revision'],
+                                    reason=why, conn=conn)
+            value = self.transition('Task', task_id, 'ready', value['revision'], reason=why, conn=conn)
+        return value

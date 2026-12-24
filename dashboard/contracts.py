@@ -11,6 +11,8 @@ from uuid import UUID
 
 
 TASK_ROLES = ('gestor', 'dev', 'security', 'ux', 'revisor')  # mirrors roles.ROLES
+# Actor of the owner's panel Approvals: never an agent, executor, artifact author or reviewer.
+RESERVED_ACTORS = frozenset({'dono-painel'})
 
 
 class ContractError(ValueError):
@@ -145,6 +147,7 @@ def validate(kind, data, catalog=None):
         integer(d['number'],1); integer(d['fencing_token'])
         obj(d['executor'], ('agent','model'))
         for v in d['executor'].values(): text(v)
+        require(actor_key(d['executor']['agent']) not in RESERVED_ACTORS, 'executor name is reserved for the owner')
         text(d['idempotency_key'])
         require(type(d['provider_refs']) is dict, 'invalid provider refs')
         for key,value in d['provider_refs'].items(): text(key); text(value)
@@ -159,6 +162,7 @@ def validate(kind, data, catalog=None):
             require(datetime.fromisoformat(d['heartbeat_at'].replace('Z','+00:00')) <= datetime.fromisoformat(d['lease_expires_at'].replace('Z','+00:00')), 'heartbeat after lease')
     elif kind == 'Artifact':
         for f in ('kind','location','author_id'): text(d[f])
+        require(actor_key(d['author_id']) not in RESERVED_ACTORS, 'author name is reserved for the owner')
         require(':' not in d['location'] and '\0' not in d['location'] and not d['location'].startswith(('/', '\\')) and '..' not in d['location'].replace('\\','/').split('/'), 'location must be internal')
         if 'size_bytes' in d: integer(d['size_bytes'])
     elif kind == 'Evidence':
@@ -179,6 +183,8 @@ def validate(kind, data, catalog=None):
             require(d['exit_code'] == 0, 'passing execution requires zero exit')
         if 'duration_ms' in d: integer(d['duration_ms'])
         if d['kind'] == 'review': require('reviewer_id' in d, 'reviewer required')
+        if 'reviewer_id' in d:
+            require(actor_key(d['reviewer_id']) not in RESERVED_ACTORS, 'reviewer name is reserved for the owner')
     elif kind == 'Approval':
         require(d['decision'] in ('approved','rejected'), 'invalid approval decision')
         obj(d['operation'], ('name','destination','scope'))

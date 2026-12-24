@@ -171,6 +171,10 @@ def review_allowed(role, author_family, reviewer_family):
     check_role(role)
     if role == 'security' and not _usable_non_local(reviewer_family):
         return False, 'security review requires a registered non-local, available reviewer'
+    # Trabalho de modelo local so e revisado por familia registrada NAO local, mesmo sem
+    # CROSS_FAMILY_REQUIRED: um qwen local (hermes) revisando o coder local nao e independente.
+    if author_family in LOCAL_FAMILIES and not _usable_non_local(reviewer_family):
+        return False, 'local author requires a registered non-local reviewer family'
     if CROSS_FAMILY_REQUIRED and (reviewer_family not in AVAILABLE_FAMILIES or author_family is None
                                   or reviewer_family == author_family):
         return False, 'cross-family review required: reviewer family must differ from author'

@@ -205,6 +205,11 @@ def _bound(cwd, deliverable):
         clean = False
     if not clean:
         raise ContractError('cwd is not the clean worktree at the deliverable commit')
+    # Ignored files (.env, build/, secret*) stay out of the commit but would still run in the check.
+    ignored = worktrees._git(cwd, 'status', '--porcelain', '--ignored=matching', '--untracked-files=all').stdout
+    if any(line.startswith('!! ') for line in ignored.splitlines()):
+        raise ContractError('worktree holds ignored files; remove them (git clean -fdX) so the check '
+                            'runs only on the committed deliverable')
 
 
 def _execute(real, cwd, timeout):

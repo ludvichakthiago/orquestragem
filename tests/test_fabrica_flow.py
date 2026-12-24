@@ -56,7 +56,8 @@ class FlowTests(unittest.TestCase):
         self.enterContext(patch.multiple(panel, ROOT=self.root, STATE=self.state, BOOK=self.book))
         self.store = contract_runtime.store(self.book)
         self.pid = str(uuid.uuid5(uuid.NAMESPACE_URL, str(self.root.resolve()).casefold()))
-        self.reviewer = agent_registry.register(self.store, 'revisor-claude', ['reviewer'])['token']
+        # Local author (hermes) needs a registered non-local reviewer family.
+        self.reviewer = agent_registry.register(self.store, 'revisor-claude', ['reviewer'], family='claude')['token']
         self.executor_token = agent_registry.register(self.store, 'hermes', ['executor', 'reviewer'])['token']
         value = task()
         value.update(project_id=self.pid, state='draft', dependencies=[], kind='implementation',
@@ -400,8 +401,9 @@ class FlowTests(unittest.TestCase):
         local = agent_registry.register(self.store, 'revisor-qwen', ['reviewer'], family='local-qwen')['token']
         with self.assertRaises(ContractError):
             self.review('revisor-qwen', local)
+        unregistered = agent_registry.register(self.store, 'revisor-claude-2', ['reviewer'])['token']
         with self.assertRaises(ContractError):  # name says claude, but no family registered
-            self.review('revisor-claude', self.reviewer)
+            self.review('revisor-claude-2', unregistered)
         disguised = agent_registry.register(self.store, 'claude-opus-5-5', ['reviewer'], family='local-gemma')['token']
         with self.assertRaises(ContractError):  # name looks Anthropic, registry says local
             self.review('claude-opus-5-5', disguised)
@@ -571,6 +573,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual((verdict['decision'], verdict['rejected_reviews']), ('wait', [ev['id']]))
 
     def test_legacy_review_in_dev_keeps_counting_after_disable(self):
+        self.executor = CLAUDE  # legacy reviews only count for non-local authors
         self.deliver()
         self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
         self.legacy_review()
@@ -578,8 +581,21 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.call('gate_apply', task_id=self.task)['task_state'], 'completed')
 
     def test_legacy_reviewer_without_family_still_works_for_dev(self):
+        self.executor = CLAUDE
         self.deliver()
         self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
+        plain = agent_registry.register(self.store, 'revisor-antigo', ['reviewer'])['token']
+        self.review('revisor-antigo', plain)
+        self.assertEqual(self.call('gate_apply', task_id=self.task)['task_state'], 'completed')
+
+    def test_regression_local_author_needs_non_local_reviewer_family(self):
+        self.deliver()  # author hermes / qwen3.8:27b: local-qwen
+        self.call('gate_check', attempt_id=self.attempt, profile='tests', criterion_ids=['c1'])
+        for name, family in (('revisor-qwen', 'local-qwen'), ('revisor-antigo', None)):
+            token = agent_registry.register(self.store, name, ['reviewer'], family=family)['token']
+            with self.assertRaises(ContractError):
+                self.review(name, token)
+        self.assertEqual(self.call('gate_evaluate', task_id=self.task)['decision'], 'wait')
         self.review('revisor-claude', self.reviewer)
         self.assertEqual(self.call('gate_apply', task_id=self.task)['task_state'], 'completed')
 
