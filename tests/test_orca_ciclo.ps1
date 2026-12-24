@@ -51,7 +51,7 @@ $script:n += 3
 $dir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-dry-" + [guid]::NewGuid().ToString('N'))
 try {
     $out = & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot '../scripts/orca_ciclo.ps1') -Stop -DryRun -EstadoDir $dir | Out-String
-    if ($out -notmatch 'DryRun' -or $out -notmatch 'keepalive' -or $out -notmatch 'wsl.exe -t') { throw "DryRun inesperado: $out" }
+    if ($out -notmatch 'DryRun' -or $out -notmatch 'keepalive' -or $out -notmatch 'wsl.exe -t' -or $out -notmatch 'gateway stop \(sem --yes\)') { throw "DryRun inesperado: $out" }
     if (Test-Path $dir) { throw 'DryRun criou estado' }
 } finally { Remove-Item -LiteralPath $dir -Recurse -ErrorAction SilentlyContinue }
 $script:n++
@@ -90,6 +90,9 @@ function Test-WslParado { $script:wslParado }
 function Start-Monitor { $script:subidos += 'monitor'; @{ nome = 'powershell'; pid = 999001; inicio = 'x'; papel = 'monitor' } }
 function Start-Painel { $script:subidos += 'painel'; @{ nome = 'python'; pid = 999002; inicio = 'x'; papel = 'painel' } }
 function Start-Wsl { $script:subidos += 'wsl' }
+$script:gw = $true
+function Test-GatewayVivo { $script:gw }
+function Start-Gateway { $script:subidos += 'gateway'; $null }
 $script:ka = $true
 function Test-KeepAliveVivo { $script:ka }
 function Start-KeepAlive { $script:subidos += 'keepalive'; @{ nome = 'wsl'; pid = 999003; inicio = 'x'; papel = 'keepalive' } }
@@ -122,6 +125,62 @@ try {
     if (@($j.processos | Where-Object { $_.papel -eq 'keepalive' }).Count -ne 1) { throw 'Keepalive nao registrado' }
     Invoke-CicloSaude -Agora $t0.AddSeconds(310) | Out-Null
     if ($script:subidos.Count -ne 1) { throw 'Backoff do keepalive' }
+    # Gateway Hermes morto: reiniciado com backoff, sem PID proprio em ciclo.json.
+    $script:ka = $true; $script:gw = $false; $script:subidos = @()
+    Invoke-CicloSaude -Agora $t0.AddSeconds(400) | Out-Null
+    if (($script:subidos -join ',') -ne 'gateway') { throw "Esperado gateway, veio $($script:subidos -join ',')" }
+    Invoke-CicloSaude -Agora $t0.AddSeconds(420) | Out-Null
+    if ($script:subidos.Count -ne 1) { throw 'Backoff do gateway' }
+    Invoke-CicloSaude -Agora $t0.AddSeconds(446) | Out-Null
+    if ($script:subidos.Count -ne 2) { throw 'Gateway nao reiniciou apos backoff' }
+    # Voltou: tentativas zeradas e nada mais reiniciado.
+    $script:gw = $true
+    Invoke-CicloSaude -Agora $t0.AddSeconds(500) | Out-Null
+    if ($script:subidos.Count -ne 2 -or $script:Saude['gateway'].tentativas -ne 0) { throw 'Gateway saudavel deve zerar tentativas' }
 } finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
-$script:n += 9
+$script:n += 13
+
+# Gateway Hermes: so o 'gateway run' do runtime Hermes conta.
+$hh = 'C:\Users\x\AppData\Local\hermes'
+$py = "$hh\tools\python-3.14\python.exe"
+$gw = @(
+    @{ ProcessId = 1; Name = 'python.exe'; ExecutablePath = $py; CommandLine = "$py -m hermes_cli.main --profile default gateway run --quiet" },
+    @{ ProcessId = 2; Name = 'pythonw.exe'; ExecutablePath = "$hh\tools\py\pythonw.exe"; CommandLine = 'pythonw.exe -m hermes_cli.main gateway run' },
+    @{ ProcessId = 3; Name = 'python.exe'; ExecutablePath = 'C:\Python312\python.exe'; CommandLine = 'python.exe -m hermes_cli.main gateway run' },
+    @{ ProcessId = 4; Name = 'python.exe'; ExecutablePath = $py; CommandLine = "$py -m hermes_cli.main gateway status" },
+    @{ ProcessId = 5; Name = 'python.exe'; ExecutablePath = $py; CommandLine = "$py -I -B dashboard/painel_local.py" },
+    @{ ProcessId = 6; Name = 'cmd.exe'; ExecutablePath = "$hh\cmd.exe"; CommandLine = 'hermes_cli.main gateway run' }
+)
+$sel = @(Select-GatewayProcessos -Processos $gw -HermesHome $hh | ForEach-Object { $_.ProcessId })
+if (($sel -join ',') -ne '1,2') { throw "Gateway selecionado: $($sel -join ',')" }
+if (Test-GatewayLinha -Linha 'x gateway run' -Exe $py -HermesHome $hh) { throw 'Sem hermes_cli.main nao e gateway' }
+$script:n += 2
+
+# Stop-Gateway com mocks: gracioso sem --yes, recusa repetida ate o prazo e so entao forca.
+$EstadoDir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-gw-" + [guid]::NewGuid().ToString('N'))
+$script:gwVivos = @(); $script:cli = @(); $script:forcados = @(); $script:pararNoStop = $true
+function Get-GatewayProcessos { $script:gwVivos }
+function Invoke-HermesCli { param([string[]] $Argumentos, [string] $Rotulo, [switch] $Esperar, [int] $TimeoutSegundos)
+    $script:cli += ($Argumentos -join ' ')
+    if ($script:pararNoStop) { $script:gwVivos = @(); return 0 }
+    return 1 }
+function Stop-GatewayForcado { param($Processos) $script:forcados += @($Processos | ForEach-Object { $_.ProcessId }); $script:gwVivos = @() }
+function Wait-Ciclo { param([int] $Segundos) }
+try {
+    if ((Stop-Gateway) -ne 'ausente' -or $script:cli.Count -ne 0) { throw 'Sem gateway nao chama o CLI' }
+    $script:gwVivos = @(@{ ProcessId = 77 })
+    if ((Stop-Gateway -PrazoSegundos 60) -ne 'parado') { throw 'Stop gracioso deveria parar' }
+    if (($script:cli -join '|') -ne 'gateway stop') { throw "CLI inesperado: $($script:cli -join '|')" }
+    if ($script:forcados.Count -ne 0) { throw 'Gracioso nao forca' }
+    $script:gwVivos = @(@{ ProcessId = 78 }); $script:cli = @(); $script:pararNoStop = $false
+    if ((Stop-Gateway -PrazoSegundos 30 -PassoSegundos 5) -ne 'forcado') { throw 'Recusa deveria forcar apos o prazo' }
+    if ($script:cli.Count -ne 3 -or ($script:cli | Where-Object { $_ -match '--yes|-y\b|--interrupt' })) { throw "Stop repetido sem --yes: $($script:cli -join '|')" }
+    if (($script:forcados -join ',') -ne '78') { throw 'Forcado deveria mirar o PID do gateway' }
+} finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
+$script:n += 7
+
+# Dono unico: o monitor de VRAM nao inicia nem para o gateway.
+$mon = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../assets/scripts/hermes-vram.ps1') -Raw
+if ($mon -match 'gateway\s+(ensure|stop|start|run)\b' -or $mon -match 'Ensure-HermesGateway|Stop-HermesGateway') { throw 'Monitor ainda e dono do gateway' }
+$script:n++
 "OK: $script:n verificacoes"

@@ -1,9 +1,12 @@
 # Guardiao do ciclo de vida da Orquestragem atrelado ao Orca.exe.
-#   -Start  sobe painel, monitor de VRAM e aquece o WSL, somente com o Orca aberto.
+#   -Start  sobe painel, monitor de VRAM, gateway Hermes e aquece o WSL, somente com o Orca aberto.
 #   -Watch  loop leve: detecta o fechamento do Orca (debounce) e executa -Stop;
-#           com o Orca aberto reinicia painel/monitor/keepalive ausentes (backoff) e o WSL se Stopped.
-#   -Stop   encerra SO o que este guardiao iniciou (PIDs em ciclo.json),
-#           descarrega modelos do Ollama e faz wsl.exe -t Ubuntu-24.04.
+#           com o Orca aberto reinicia painel/monitor/keepalive/gateway ausentes (backoff) e o WSL se Stopped.
+#   -Stop   encerra SO o que este guardiao iniciou (PIDs em ciclo.json), para o gateway Hermes
+#           (gateway stop sem --yes; forca so apos o prazo), descarrega modelos do Ollama
+#           e faz wsl.exe -t Ubuntu-24.04.
+# Dono unico do gateway Hermes: este guardiao. O monitor de VRAM nao inicia nem para o gateway
+# (a deteccao de janela dele trata o Orca minimizado como fechado e brigaria com este ciclo).
 #   -DryRun so imprime o que faria. Sem nenhum modo, apenas define funcoes (testes).
 # Arquivo ASCII e sem BOM de proposito (PowerShell 5.1 le sem BOM como ANSI).
 param(
@@ -22,6 +25,10 @@ $script:OrcaExe = Join-Path $env:LOCALAPPDATA 'Programs\orca\Orca.exe'
 $script:Raiz = Split-Path -Parent $PSScriptRoot
 $script:Python = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
 $script:MonitorPs1 = Join-Path $env:LOCALAPPDATA 'hermes\tools\gestor-vram\hermes-vram.ps1'
+$script:HermesCli = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
+$script:HermesHome = Join-Path $env:LOCALAPPDATA 'hermes'
+$script:GatewayPrazoSegundos = 60     # prazo do stop gracioso antes de forcar
+$script:GatewayEnsure = $null         # processo do ultimo 'gateway ensure' em andamento
 
 # ---------- Logica pura (sem efeitos colaterais) ----------
 
@@ -118,6 +125,22 @@ function Select-KeepAliveRaizes {
     return @($ka | Where-Object { $ids -notcontains [int]$_.ParentProcessId })
 }
 
+# Processo do gateway Hermes: python(w).exe do runtime Hermes rodando 'hermes_cli.main ... gateway run'.
+function Test-GatewayLinha {
+    param([string] $Linha, [string] $Exe, [string] $HermesHome)
+    if (-not $Linha -or -not $Exe) { return $false }
+    if ($HermesHome -and -not $Exe.StartsWith($HermesHome.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return ($Linha -match '(?i)hermes_cli\.main\b.*\bgateway\s+run\b')
+}
+
+function Select-GatewayProcessos {
+    param($Processos, [string] $HermesHome)
+    return @($Processos | Where-Object {
+        @('python.exe', 'pythonw.exe') -contains ([string]$_.Name).ToLowerInvariant() -and
+        (Test-GatewayLinha -Linha $_.CommandLine -Exe $_.ExecutablePath -HermesHome $HermesHome)
+    })
+}
+
 function ConvertTo-CicloJson {
     param([hashtable] $Estado)
     return ($Estado | ConvertTo-Json -Depth 5)
@@ -196,6 +219,8 @@ function Invoke-CicloStart {
     }
     if ($DryRun) { Write-Host "[DryRun] manteria a distro ligada: wsl.exe $((Get-KeepAliveArgs $Distro) -join ' ')" }
     elseif (@(Get-KeepAliveRaizes).Count -eq 0) { $lista += Start-KeepAlive }
+    if ($DryRun) { Write-Host "[DryRun] garantiria o gateway Hermes: hermes.exe gateway ensure --no-replace" }
+    elseif (-not (Test-GatewayVivo)) { try { Start-Gateway | Out-Null } catch { Write-Host "Falha ao iniciar gateway Hermes: $($_.Exception.Message)" } }
     if ($DryRun) { Write-Host "[DryRun] aqueceria WSL: wsl.exe -d $Distro -u root -- systemctl start ollama" }
     else { Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wsl.exe') -ArgumentList @('-d', $Distro, '-u', 'root', '--', 'systemctl', 'start', 'ollama') -WindowStyle Hidden | Out-Null }
     # Marca o ciclo como ativo mesmo sem PIDs proprios: evita subir de novo a cada volta
@@ -247,11 +272,13 @@ function Invoke-CicloStop {
         Stop-Process -Id ([int]$x.ProcessId) -Force -ErrorAction SilentlyContinue
     }
     if ($DryRun) {
+        Write-Host '[DryRun] pararia o gateway Hermes: hermes.exe gateway stop (sem --yes), forcando apos o prazo'
         Write-Host '[DryRun] descarregaria modelos do Ollama (api/ps + keep_alive=0)'
         Write-Host '[DryRun] encerraria o cliente keepalive do WSL'
         Write-Host "[DryRun] executaria: wsl.exe -t $Distro"
         return
     }
+    try { Write-Host "Gateway Hermes: $(Stop-Gateway)" } catch { Write-Host "Falha ao parar gateway Hermes: $($_.Exception.Message)" }
     try {
         $ps = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/ps' -TimeoutSec 3
         foreach ($m in @($ps.models)) {
@@ -299,6 +326,75 @@ function Start-Wsl {
     Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wsl.exe') -ArgumentList @('-d', $Distro, '-u', 'root', '--', 'systemctl', 'start', 'ollama') -WindowStyle Hidden | Out-Null
 }
 
+function Get-GatewayProcessos {
+    $todos = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue)
+    return @(Select-GatewayProcessos -Processos $todos -HermesHome $script:HermesHome)
+}
+
+function Test-GatewayVivo { return (@(Get-GatewayProcessos).Count -ge 1) }
+
+# Roda o CLI do Hermes oculto, com stdin vazio (nunca fica preso no prompt y/N) e saida em arquivo.
+# Com -Esperar aguarda ate o prazo e devolve o codigo de saida (-1 se estourou); sem, devolve o processo.
+function Invoke-HermesCli {
+    param([string[]] $Argumentos, [string] $Rotulo, [switch] $Esperar, [int] $TimeoutSegundos = 30)
+    if (!(Test-Path -LiteralPath $script:HermesCli)) { throw "Hermes CLI ausente: $script:HermesCli" }
+    if (!(Test-Path -LiteralPath $EstadoDir)) { New-Item -ItemType Directory -Path $EstadoDir -Force | Out-Null }
+    $vazio = Join-Path $EstadoDir 'stdin-vazio.txt'
+    if (!(Test-Path -LiteralPath $vazio)) { Write-Sem-Bom -Caminho $vazio -Texto '' }
+    $p = Start-Process -FilePath $script:HermesCli -ArgumentList $Argumentos -WindowStyle Hidden -PassThru `
+        -RedirectStandardInput $vazio -RedirectStandardOutput (Join-Path $EstadoDir "gateway-$Rotulo.out.log") `
+        -RedirectStandardError (Join-Path $EstadoDir "gateway-$Rotulo.err.log")
+    $null = $p.Handle   # PS 5.1: sem o handle o ExitCode se perde
+    if (-not $Esperar) { return $p }
+    if (-not $p.WaitForExit($TimeoutSegundos * 1000)) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        return -1
+    }
+    return $p.ExitCode
+}
+
+# 'gateway ensure' e o caminho do Hermes para um app que mantem o gateway enquanto vive
+# (sem idle-exit, sem servico, sem substituir um dono existente). Nao bloqueia o -Watch:
+# a proxima verificacao de saude ve o processo; um ensure em andamento nao e duplicado.
+function Start-Gateway {
+    $e = $script:GatewayEnsure
+    if ($e -and -not $e.HasExited) { Write-Host 'gateway ensure ainda em andamento: aguardando.'; return $null }
+    if ($e -and $e.ExitCode -ne 0) { Write-Host "gateway ensure anterior saiu com codigo $($e.ExitCode)" }
+    $script:GatewayEnsure = Invoke-HermesCli -Argumentos @('gateway', 'ensure', '--no-replace', '--timeout', '60') -Rotulo 'ensure'
+    return $null
+}
+
+function Stop-GatewayForcado {
+    param($Processos)
+    foreach ($g in @($Processos)) {
+        & (Join-Path $env:WINDIR 'System32\taskkill.exe') /PID ([int]$g.ProcessId) /T /F 2>&1 | Out-Null
+    }
+}
+
+function Wait-Ciclo { param([int] $Segundos) Start-Sleep -Seconds $Segundos }
+
+# Stop gracioso sem --yes: o CLI recusa interromper turnos/cron/delegacoes ativos sem um
+# terminal. Repete ate o prazo (o trabalho ativo pode terminar); so entao encerra a arvore.
+# Retorna 'ausente', 'parado' ou 'forcado'.
+function Stop-Gateway {
+    param([int] $PrazoSegundos = $script:GatewayPrazoSegundos, [int] $PassoSegundos = 5)
+    if (@(Get-GatewayProcessos).Count -eq 0) { return 'ausente' }
+    $decorrido = 0
+    while ($true) {
+        $codigo = Invoke-HermesCli -Argumentos @('gateway', 'stop') -Rotulo 'stop' -Esperar -TimeoutSegundos 30
+        if ($codigo -ne 0) { Write-Host "gateway stop recusou ou falhou (codigo $codigo): trabalho ativo ou CLI indisponivel." }
+        for ($i = 0; $i -lt 2; $i++) {
+            if (@(Get-GatewayProcessos).Count -eq 0) { return 'parado' }
+            Wait-Ciclo $PassoSegundos; $decorrido += $PassoSegundos
+        }
+        if (@(Get-GatewayProcessos).Count -eq 0) { return 'parado' }
+        if ($decorrido -ge $PrazoSegundos) { break }
+    }
+    Write-Host "gateway nao parou em $PrazoSegundos s: encerrando a arvore do processo."
+    Stop-GatewayForcado -Processos @(Get-GatewayProcessos)
+    return 'forcado'
+}
+
 # Estado de backoff por componente (vive enquanto o -Watch roda).
 $script:Saude = @{}
 $script:BackoffSegundos = 45
@@ -313,6 +409,7 @@ function Invoke-CicloSaude {
         @{ nome = 'monitor'; teste = { Test-MonitorVivo }; subir = { Start-Monitor } },
         @{ nome = 'painel'; teste = { Test-PainelVivo }; subir = { Start-Painel } },
         @{ nome = 'keepalive'; teste = { Test-KeepAliveVivo }; subir = { Start-KeepAlive } },
+        @{ nome = 'gateway'; teste = { Test-GatewayVivo }; subir = { Start-Gateway } },
         @{ nome = 'wsl'; teste = { -not (Test-WslParado) }; subir = { Start-Wsl; $null } }
     )
     foreach ($c in $comps) {

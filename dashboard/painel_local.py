@@ -218,8 +218,20 @@ def orca():
 
 
 def hermes():
+    """Online when hermes.exe runs or the gateway runs as python ... hermes_cli.main gateway run."""
     output = command(TASKLIST, "/FI", "IMAGENAME eq hermes.exe", "/FO", "CSV", "/NH")
-    return {"online": '"hermes.exe"' in output.lower()}
+    if '"hermes.exe"' in output.lower():
+        return {"online": True}
+    try:
+        count = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" | "
+             "Where-Object { $_.CommandLine -match 'hermes_cli\\.main' -and $_.CommandLine -match 'gateway\\s+run' }).Count"],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).decode("ascii", "ignore").strip()
+        return {"online": count.isdigit() and int(count) > 0}
+    except (OSError, subprocess.SubprocessError):
+        return {"online": False}
 
 
 class Snapshot:
@@ -246,7 +258,7 @@ class Snapshot:
                     "loginFlow": get_login_status()}
 
 
-SNAPSHOT = Snapshot
+SNAPSHOT = Snapshot()
 
 
 
@@ -306,7 +318,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/health":
             self.send_json(saude.snapshot())
         elif self.path == "/api/status":
-            self.send_json(SNAPSHOT.read())
+            try:
+                self.send_json(SNAPSHOT.read())
+            except Exception:
+                self.send_json({"error": "Status indisponível."}, 503)
         elif self.path.split("?", 1)[0] == "/api/fabrica":
             self.send_fabrica()
         else:

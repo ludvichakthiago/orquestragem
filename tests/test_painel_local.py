@@ -59,6 +59,19 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(code, 503)
         self.assertNotIn(b"secret", body)
 
+    def test_status_endpoint_reads_snapshot(self):
+        self.assertIsInstance(panel.SNAPSHOT, panel.Snapshot)
+        snap = {"ollama": {}, "orca": {}, "github": {}, "loginFlow": {}}
+        with patch.object(panel.SNAPSHOT, "read", return_value=snap):
+            code, body = self.request("/api/status")
+        self.assertEqual((code, json.loads(body)), (200, snap))
+
+    def test_status_endpoint_failure_is_generic(self):
+        with patch.object(panel.SNAPSHOT, "read", side_effect=RuntimeError("C:/secret")):
+            code, body = self.request("/api/status")
+        self.assertEqual(code, 503)
+        self.assertNotIn(b"secret", body)
+
     def test_reject_nonlocal(self):
         for headers in ({"Host": "evil.invalid"}, {"Origin": "null"},
                         {"Origin": "https://evil.invalid"}, {"Sec-Fetch-Site": "cross-site"}):
@@ -83,11 +96,21 @@ class PanelTests(unittest.TestCase):
                 {"name": "hermes", "state": "working"}]})
 
     def test_no_fake_status_when_tools_unavailable(self):
-        with patch.object(panel, "command", return_value=""):
+        with patch.object(panel, "command", return_value=""), \
+                patch.object(panel.subprocess, "check_output", side_effect=OSError):
             self.assertIsNone(panel.gpu())
             self.assertIsNone(panel.github()["login"])
             self.assertFalse(panel.orca()["online"])
             self.assertFalse(panel.hermes()["online"])
+
+    def test_hermes_online_by_gateway_process(self):
+        with patch.object(panel, "command", return_value=""):
+            with patch.object(panel.subprocess, "check_output", return_value=b"1\r\n"):
+                self.assertTrue(panel.hermes()["online"])
+            with patch.object(panel.subprocess, "check_output", return_value=b"0\r\n"):
+                self.assertFalse(panel.hermes()["online"])
+        with patch.object(panel, "command", return_value='"hermes.exe","1"'):
+            self.assertTrue(panel.hermes()["online"])
 
 
 if __name__ == "__main__":

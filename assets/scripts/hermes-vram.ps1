@@ -121,19 +121,8 @@ function Get-HermesMode {
     }
     return 'closed'
 }
-function Ensure-HermesGateway {
-    # Do not restart an existing gateway during ACP admission or startup.
-    $existingGateway=Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'gateway (run|start)' -and $_.ExecutablePath -like '*hermes*' }
-    if ($existingGateway) { return }
-    $cli=Join-Path $env:LOCALAPPDATA 'hermes/bin/hermes.exe'
-    if (!(Test-Path -LiteralPath $cli)) { throw 'Hermes CLI indisponível' }
-    $result=& $cli gateway status 2>$null | Out-String
-    if ($LASTEXITCODE -ne 0 -or $result -notmatch 'Gateway is running') {
-        & $cli gateway ensure --timeout 60 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Hermes gateway não iniciou' }
-    }
-}
+# The Hermes gateway is owned by the Orca guardian (scripts/orca_ciclo.ps1):
+# this monitor never starts or stops it, so a minimized Orca cannot fight that cycle.
 function Apply-HermesPatch {
     param([string] $Source,[string] $PatchPath,[string] $Marker)
     if ((Get-Content -LiteralPath $Source -Raw -Encoding UTF8).Contains($Marker)) { return }
@@ -222,13 +211,6 @@ function Stop-LocalOllama {
         if (!$p.WaitForExit(15000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     }
 }
-function Stop-HermesGateway {
-    $cli=Join-Path $env:LOCALAPPDATA 'hermes/bin/hermes.exe'
-    if (Test-Path -LiteralPath $cli) {
-        # No --yes: the CLI refuses to interrupt active turns without consent.
-        try { $null=& $cli gateway stop 2>$null } catch {}
-    }
-}
 function Get-LoadedModels {
     $request=$client.GetStringAsync('ps')
     if (!$request.Wait(3000)) { throw 'Ollama timeout' }
@@ -247,7 +229,6 @@ while ($true) {
         if ($warm -and $now -ge $nextPoll) {
             Ensure-LocalOllama
             Ensure-HermesCoderPatch
-            Ensure-HermesGateway
             Ensure-LocalDashboard
         }
         if ($pending) {
@@ -329,7 +310,6 @@ while ($true) {
                 Stop-HermesKeepAlive
                 if (@($loaded).Count -eq 0) { Stop-LocalOllama }
                 Stop-LocalDashboard
-                Stop-HermesGateway
                 $owned=$false
             }
             continue
@@ -355,7 +335,6 @@ while ($true) {
         if ($state -eq 'closed') {
             try { Stop-HermesKeepAlive } catch {}
             try { Stop-LocalDashboard } catch {}
-            try { Stop-HermesGateway } catch {}
             $owned=$false
         }
         $failures++
