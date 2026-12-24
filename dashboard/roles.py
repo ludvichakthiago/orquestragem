@@ -16,8 +16,8 @@ LOCAL_FAMILIES = frozenset({'local-qwen', 'local-gemma', 'local-other'})
 # nunca e aceita onde a familia importa (security e revisao cruzada).
 AVAILABLE_FAMILIES = frozenset({'local-qwen', 'local-gemma', 'local-other', 'claude'})
 # Assinatura (cota fixa): o router dispensa o limite de tokens/orcamento, mas AINDA exige
-# external_authorized (concessao ativa do dono em budget.py). Decisao do coordenador de 23/12/2026,
-# pendente de confirmacao do dono. O limite de tokens vale so para familias de API paga por token.
+# external_authorized (concessao ativa do dono ou assinatura permanente em budget.py, criada so pelo
+# fabrica_admin.py). O limite de tokens vale so para familias de API paga por token.
 SUBSCRIPTION_FAMILIES = frozenset({'claude', 'codex'})
 
 # Revisao cruzada obrigatoria entre familias. False preserva o comportamento atual (basta o revisor

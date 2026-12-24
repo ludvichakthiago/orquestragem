@@ -1,6 +1,7 @@
 """Owner-defined external budget (tokens and micro-USD)."""
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -140,6 +141,43 @@ class BudgetTests(unittest.TestCase):
         a = budget.status(self.store, P)['audit']
         self.assertEqual([e['event'] for e in a], ['granted', 'allowed', 'denied'])
         self.assertEqual(a[2]['reason'], 'budget exceeded')
+
+
+class SubscriptionMigrationTests(unittest.TestCase):
+    """Banco antigo com budget_grants/budget_audit e sem subscription_auth: migracao aditiva."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = root / 'old.sqlite'
+        conn = sqlite3.connect(self.path)
+        conn.execute('CREATE TABLE budget_grants(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, '
+                     'provider TEXT NOT NULL, max_tokens INTEGER NOT NULL, max_cost INTEGER NOT NULL, '
+                     'used_tokens INTEGER NOT NULL DEFAULT 0, used_cost INTEGER NOT NULL DEFAULT 0, '
+                     'approver_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, '
+                     'superseded INTEGER NOT NULL DEFAULT 0)')
+        conn.execute('CREATE TABLE budget_audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, '
+                     'project_id TEXT NOT NULL, provider TEXT, request_id TEXT, event TEXT NOT NULL, '
+                     'tokens INTEGER, cost INTEGER, grant_id TEXT, reason TEXT)')
+        conn.execute("INSERT INTO budget_grants VALUES('g1',?,'openai',10,1,0,0,'dono','2026-12-01T00:00:00Z',"
+                     "'2999-01-01T00:00:00Z',0)", (P,))
+        conn.commit()
+        conn.close()
+        self.store = Store(self.path)
+
+    def test_old_database_gets_table_and_keeps_grants(self):
+        self.assertEqual(budget.subscription_providers(self.store, P), frozenset())
+        s = budget.status(self.store, P)
+        self.assertEqual(([g['grant_id'] for g in s['grants']], s['subscriptions']), (['g1'], []))
+        made = budget.allow_subscription(self.store, 'claude', P)
+        self.assertEqual(budget.subscription_providers(self.store, P), frozenset({'claude'}))
+        self.assertEqual(budget.subscription_providers(self.store, 'outro'), frozenset())
+        self.assertEqual([a['event'] for a in budget.status(self.store, P)['audit']], ['subscription_allowed'])
+        with self.assertRaises(ContractError):  # paid API stays grant-only
+            budget.allow_subscription(self.store, 'openai', P)
+        with self.assertRaises(ContractError):  # standing authorization is not a budget
+            budget.authorize_call(self.store, P, 'claude', 1, 'r1')
+        self.assertEqual(budget.revoke_subscription(self.store, 'claude')['revoked'], [made['id']])
+        self.assertEqual(budget.subscription_providers(self.store, P), frozenset())
 
 
 if __name__ == '__main__':

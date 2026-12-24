@@ -603,7 +603,11 @@ def engine(folder,op,req):
         return {'exported':learning.export_rules(store,project_id,STATE/'orquestragem/regras-hermes.md')}
     if op=='route':
         active=[g for g in budget_policy.status(store,project_id)['grants'] if g['active']]
-        authorized=bool(active)  # owner authorization: any live grant (subscriptions skip the token limit)
+        # Owner authorization: live grants, plus standing subscription authorizations (fabrica_admin.py
+        # only; this project or all). Subscriptions skip the token limit; paid APIs stay grant-only.
+        subscribed=budget_policy.subscription_providers(store,project_id)
+        providers={g['provider'] for g in active}|subscribed
+        authorized=bool(active) or bool(subscribed)
         grants=[g for g in active if g['remaining_tokens']>0]
         left=max([g['remaining_tokens'] for g in grants],default=0)
         role=req.get('role')
@@ -629,7 +633,7 @@ def engine(folder,op,req):
             raise ValueError('revisor exige attempt_id (familia do autor)')
         return router.route(req.get('task_kind'),req.get('requirements') or {},usage=resource_policy.usage(store),
             external_authorized=authorized,budget_left_tokens=left if grants else None,
-            role=role,author_family=author,authorized_providers={g['provider'] for g in active})
+            role=role,author_family=author,authorized_providers=providers)
     for key in ('attempt_id','task_id','request_id'):
         if key in req and op in ('metrics_record','metrics_summary','budget_call','resource_reserve') and not isinstance(req[key],str):
             raise ValueError('Campo inválido: '+key)

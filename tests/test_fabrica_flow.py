@@ -499,6 +499,62 @@ class FlowTests(unittest.TestCase):
                   expires_in_h=1, approver_id='dono', token=owner)
         self.assertEqual(self.call('route', task_kind='implementation', task_id=self.task)['family'], 'claude')
 
+    def admin(self, *argv):
+        import fabrica_admin
+        with patch('sys.stdout', new=io.StringIO()) as out:
+            code = fabrica_admin.main(['--db', str(self.book), '--tokens', str(self.state / 'tokens'), *argv])
+        return code, json.loads(out.getvalue())
+
+    def test_standing_subscription_authorizes_claude_without_grant_until_revoked(self):
+        self.use_role_task('ux')
+        route = lambda: self.call('route', task_kind='implementation', task_id=self.task)
+        self.assertEqual(route()['decision'], 'wait')
+        code, made = self.admin('subscription-allow', 'claude')
+        self.assertEqual((code, made['project_id'], made['provider'], made['active']), (0, '*', 'claude', True))
+        self.assertEqual(self.admin('subscription-allow', 'claude', '--all')[1]['created'], False)  # idempotent
+        big = self.call('route', task_kind='implementation', task_id=self.task, requirements={'tokens': 10 ** 6})
+        self.assertEqual((big['family'], big['subscription']), ('claude', True))
+        self.assertEqual([s['provider'] for s in self.call('budget_status')['subscriptions']], ['claude'])
+        self.assertEqual(self.call('budget_status')['grants'], [])
+        # A standing subscription is no budget: generic external fallback and budget_call stay refused.
+        self.assertFalse(self.call('route', task_kind='analysis', requirements={'tokens': 10 ** 6})['external'])
+        code, listed = self.admin('subscriptions')
+        self.assertEqual((code, len(listed['subscriptions'])), (0, 1))
+        code, gone = self.admin('subscription-revoke', 'claude')
+        self.assertEqual((code, len(gone['revoked'])), (0, 1))
+        self.assertEqual(route()['decision'], 'wait')
+        self.assertEqual(self.admin('subscriptions', '--active')[1]['subscriptions'], [])
+        self.assertFalse(self.admin('subscriptions')[1]['subscriptions'][0]['active'])
+
+    def test_subscription_scoped_to_project_and_paid_providers_refused(self):
+        self.use_role_task('ux')
+        route = lambda: self.call('route', task_kind='implementation', task_id=self.task)
+        self.assertEqual(self.admin('subscription-allow', 'claude', '--project', 'outro')[0], 0)
+        self.assertEqual(route()['decision'], 'wait')
+        self.assertEqual(self.admin('subscription-allow', 'claude', '--project', self.pid)[0], 0)
+        self.assertEqual(route()['family'], 'claude')
+        self.admin('subscription-revoke', 'claude', '--project', self.pid)
+        self.assertEqual(route()['decision'], 'wait')
+        self.assertEqual(len(self.admin('subscriptions', '--active')[1]['subscriptions']), 1)  # 'outro' kept
+        for bad in ('openai-api', 'externo', 'local-qwen', 'Claude ', ''):
+            with self.subTest(provider=bad):
+                code, out = self.admin('subscription-allow', bad)
+                self.assertEqual(code, 1)
+                self.assertIn('subscription family', out['error'])
+        # Codex is a subscription family but has no agent yet: allowed, still routes nothing to codex.
+        self.assertEqual(self.admin('subscription-allow', 'codex')[0], 0)
+        self.assertEqual(route()['decision'], 'wait')
+
+    def test_panel_cannot_create_or_revoke_standing_subscription(self):
+        self.assertFalse([op for op in panel.ENGINE_OPS if 'subscription' in op])
+        owner = agent_registry.register(self.store, 'dono', ['approver'])['token']
+        for action in ('subscription_allow', 'subscription-allow', 'subscription_revoke', 'subscriptions'):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                self.call(action, provider='claude', approver_id='dono', token=owner)
+        self.assertEqual(self.call('budget_status')['subscriptions'], [])
+        self.use_role_task('ux')
+        self.assertEqual(self.call('route', task_kind='implementation', task_id=self.task)['decision'], 'wait')
+
     def legacy_review(self):
         """A review recorded without reviewer family (as before roles existed)."""
         import gate_checks

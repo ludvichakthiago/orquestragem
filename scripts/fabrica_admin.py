@@ -7,6 +7,11 @@
   agent-family NOME F       define a familia de um agente ja registrado
   agent-rotate NOME         gera novo token e substitui o arquivo
   agent-disable NOME        desabilita o agente
+  subscription-allow PROVEDOR [--project ID|--all]  autorizacao permanente de assinatura (so claude
+                            ou codex, preco fixo); sem expiracao ate revogar. --all (padrao) vale
+                            para todos os projetos
+  subscription-revoke PROVEDOR [--project ID]  revoga (sem --project: todos os escopos)
+  subscriptions [--active]  lista as autorizacoes de assinatura
 
 Tokens nunca sao impressos: so o caminho do arquivo. O stdout e um JSON.
 """
@@ -18,6 +23,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dashboard'))
 import agent_registry  # noqa: E402
+import budget  # noqa: E402
 import gate_profiles  # noqa: E402
 import gate_signing  # noqa: E402
 from contract_store import Store  # noqa: E402
@@ -50,6 +56,12 @@ def run(args):
         return {'agent_id': args.name, 'token_file': str(path)}
     if args.cmd == 'agent-disable':
         return {'disabled': agent_registry.disable(store, args.name)}
+    if args.cmd == 'subscription-allow':
+        return budget.allow_subscription(store, args.provider, args.project)
+    if args.cmd == 'subscription-revoke':
+        return budget.revoke_subscription(store, args.provider, args.project)
+    if args.cmd == 'subscriptions':
+        return {'subscriptions': budget.list_subscriptions(store, active_only=args.active)}
     raise SystemExit('comando desconhecido')
 
 
@@ -63,6 +75,13 @@ def main(argv=None):
     fam = sub.add_parser('agent-family'); fam.add_argument('name'); fam.add_argument('family', choices=FAMILIES)
     for name in ('agent-rotate', 'agent-disable'):
         sub.add_parser(name).add_argument('name')
+    allow = sub.add_parser('subscription-allow'); allow.add_argument('provider')
+    scope = allow.add_mutually_exclusive_group()
+    scope.add_argument('--project', help='id do projeto (uuid do painel)')
+    scope.add_argument('--all', action='store_true', help='todos os projetos (padrao)')
+    revoke = sub.add_parser('subscription-revoke'); revoke.add_argument('provider')
+    revoke.add_argument('--project', help='so este projeto; sem ele revoga todos os escopos')
+    sub.add_parser('subscriptions').add_argument('--active', action='store_true')
     args = p.parse_args(argv)
     try:
         print(json.dumps(run(args), ensure_ascii=False))

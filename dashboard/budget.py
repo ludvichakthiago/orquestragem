@@ -3,6 +3,12 @@
 grant_external() needs an authenticated agent holding role 'approver' (same pattern as
 release_package.approve). authorize_call() debits idempotently by request_id and refuses without a
 live, in-scope grant. Every call, allowed or denied, lands in the audit table. No network access.
+
+Standing subscription authorization (allow_subscription/revoke_subscription): owner-only, written only
+by scripts/fabrica_admin.py (direct DB access, never a panel op). Accepted only for
+roles.SUBSCRIPTION_FAMILIES (fixed price); it authorizes routing to that family without a grant and
+without expiry until revoked. Paid API providers stay grant-only. It never debits nor authorizes
+authorize_call().
 """
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -10,11 +16,14 @@ from uuid import uuid4
 try:
     from .contracts import ContractError
     from . import agent_registry
+    from .roles import SUBSCRIPTION_FAMILIES
 except ImportError:
     from contracts import ContractError
     import agent_registry
+    from roles import SUBSCRIPTION_FAMILIES
 
 ROLE = 'approver'
+ALL_PROJECTS = '*'
 MAX_HOURS = 72
 MAX_VALUE = 10 ** 15
 
@@ -58,6 +67,8 @@ def _ensure(conn):
                  'event TEXT NOT NULL, tokens INTEGER, cost INTEGER, grant_id TEXT, reason TEXT)')
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS budget_audit_once ON budget_audit(project_id, request_id) "
                  "WHERE event='allowed'")
+    conn.execute('CREATE TABLE IF NOT EXISTS subscription_auth(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, '
+                 'provider TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT)')
 
 
 def _audit(conn, moment, project_id, provider, request_id, event, tokens, cost, grant_id, reason=None):
@@ -137,6 +148,71 @@ def authorize_call(store, project_id, provider, tokens, request_id, *, cost_micr
     raise ContractError(refusal)
 
 
+def _subscription(provider):
+    if type(provider) is not str or provider.strip() not in SUBSCRIPTION_FAMILIES:
+        raise ContractError('provider must be a subscription family: %s' % ', '.join(sorted(SUBSCRIPTION_FAMILIES)))
+    return provider.strip()
+
+
+def _scope(project_id):
+    return ALL_PROJECTS if project_id is None else _text(project_id, 'project_id')
+
+
+def _sub_rows(conn, where='', args=()):
+    rows = conn.execute('SELECT id,project_id,provider,created_at,revoked_at FROM subscription_auth %s '
+                        'ORDER BY created_at, id' % where, args).fetchall()
+    return [dict(zip(('id', 'project_id', 'provider', 'created_at', 'revoked_at'), r),
+                 active=r[4] is None) for r in rows]
+
+
+def allow_subscription(store, provider, project_id=None, *, now=None):
+    """Owner-only (CLI). Standing authorization for a subscription family; project_id None = all projects."""
+    provider, scope, moment = _subscription(provider), _scope(project_id), _now(now)
+    with store.transaction() as conn:
+        _ensure(conn)
+        known = _sub_rows(conn, 'WHERE project_id=? AND provider=? AND revoked_at IS NULL', (scope, provider))
+        if known:
+            return dict(known[0], created=False)
+        ident = str(uuid4())
+        conn.execute('INSERT INTO subscription_auth(id,project_id,provider,created_at) VALUES(?,?,?,?)',
+                     (ident, scope, provider, _iso(moment)))
+        _audit(conn, moment, scope, provider, None, 'subscription_allowed', None, None, None)
+        return dict(_sub_rows(conn, 'WHERE id=?', (ident,))[0], created=True)
+
+
+def revoke_subscription(store, provider, project_id=None, *, now=None):
+    """Owner-only (CLI). Revoke active standing authorizations of provider: every scope (None) or one."""
+    provider, moment = _subscription(provider), _now(now)
+    with store.transaction() as conn:
+        _ensure(conn)
+        if project_id is None:
+            where, args = 'WHERE provider=? AND revoked_at IS NULL', (provider,)
+        else:
+            where, args = 'WHERE provider=? AND project_id=? AND revoked_at IS NULL', (provider, _scope(project_id))
+        hit = _sub_rows(conn, where, args)
+        for row in hit:
+            conn.execute('UPDATE subscription_auth SET revoked_at=? WHERE id=?', (_iso(moment), row['id']))
+            _audit(conn, moment, row['project_id'], provider, None, 'subscription_revoked', None, None, None)
+    return {'provider': provider, 'revoked': [r['id'] for r in hit]}
+
+
+def list_subscriptions(store, *, active_only=False):
+    with store.transaction() as conn:
+        _ensure(conn)
+        rows = _sub_rows(conn, 'WHERE revoked_at IS NULL' if active_only else '')
+    return rows
+
+
+def subscription_providers(store, project_id):
+    """Providers with an active standing authorization for this project or for all projects."""
+    project_id = _text(project_id, 'project_id')
+    with store.transaction() as conn:
+        _ensure(conn)
+        rows = conn.execute('SELECT DISTINCT provider FROM subscription_auth WHERE revoked_at IS NULL AND '
+                            'project_id IN (?,?)', (project_id, ALL_PROJECTS)).fetchall()
+    return frozenset(r[0] for r in rows if r[0] in SUBSCRIPTION_FAMILIES)
+
+
 def status(store, project_id, *, now=None):
     project_id = _text(project_id, 'project_id')
     moment = _now(now)
@@ -154,4 +230,6 @@ def status(store, project_id, *, now=None):
                            'reason'), r)) for r in conn.execute(
             'SELECT seq,at,provider,request_id,event,tokens,cost,grant_id,reason FROM budget_audit '
             'WHERE project_id=? ORDER BY seq', (project_id,))]
-    return {'project_id': project_id, 'grants': grants, 'audit': audit}
+        subscriptions = _sub_rows(conn, 'WHERE revoked_at IS NULL AND project_id IN (?,?)',
+                                  (project_id, ALL_PROJECTS))
+    return {'project_id': project_id, 'grants': grants, 'audit': audit, 'subscriptions': subscriptions}

@@ -6,7 +6,8 @@ O motor guarda o estado, as permissoes e a validacao. O Hermes decide e delega p
 
 1. `python -I -B scripts/fabrica_admin.py init` cria a chave de assinatura e os perfis de comando.
 2. `python -I -B scripts/fabrica_admin.py agent-add NOME --roles reviewer --family claude` registra um revisor e a familia do modelo dele. O token vai para um arquivo do dono e nunca e impresso. `agent-family NOME FAMILIA` corrige a familia de um agente antigo. Tarefas de security so aceitam executor e revisor com familia registrada nao local.
-3. Reinicie o painel local para carregar as operacoes do motor.
+3. Assinatura de preco fixo (opcional): `python -I -B scripts/fabrica_admin.py subscription-allow claude` autoriza de forma permanente o agente de assinatura em todos os projetos (`--project ID` limita a um projeto; `--all` e o padrao). So `claude` e `codex` sao aceitos; API paga por token continua exigindo concessao `budget_grant` com expiracao. `subscription-revoke claude [--project ID]` revoga e `subscriptions [--active]` lista. O painel so le essa autorizacao (`route`, `budget_status`); nao ha operacao do painel que a crie ou revogue.
+4. Reinicie o painel local para carregar as operacoes do motor.
 
 ## Fluxo de uma tarefa
 
