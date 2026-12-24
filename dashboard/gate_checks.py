@@ -7,13 +7,16 @@ auxiliary artifact. Decisions belong to quality_gate; this module only produces 
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import UUID, uuid5
 
@@ -212,11 +215,11 @@ def _bound(cwd, deliverable):
                             'runs only on the committed deliverable')
 
 
-def _execute(real, cwd, timeout):
+def _execute(real, cwd, timeout, extra_env=None):
     start = time.monotonic()
     notes = ''
     try:
-        done = subprocess.run(real, cwd=cwd, env=_env(), shell=False, stdin=subprocess.DEVNULL,
+        done = subprocess.run(real, cwd=cwd, env=_env() | dict(extra_env or {}), shell=False, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
         code, out = done.returncode, done.stdout
     except subprocess.TimeoutExpired as exc:
@@ -227,6 +230,121 @@ def _execute(real, cwd, timeout):
     if notes:
         text += ('\n' if text else '') + '[' + notes + ']'
     return code, redact(text), int((time.monotonic() - start) * 1000)
+
+
+# ---------------------------------------------------------------- runner do dono (unittest)
+# A saida de texto e do codigo testado: um modulo pode imprimir "Ran 3 tests ... OK" e chamar
+# os._exit(0) na importacao. Um perfil unittest (e o arquivo de teste do criterio 'artifact') roda pelo
+# runner do motor, que mora FORA do worktree e grava o resultado contado pelo TestResult, com um nonce
+# novo por rodada, num arquivo temporario fora do worktree. Sem o marcador valido o resultado e 'fail'.
+# Limite: o teste roda no mesmo processo do runner e em tese ainda pode forjar o arquivo; a revisao
+# independente continua obrigatoria (o revisor procura os._exit/sys.exit/atexit nos testes).
+# Perfis pytest e scripts comuns continuam valendo so pelo codigo de saida (limite documentado).
+RUNNER = Path(__file__).resolve().parent / 'runner_testes_dono.py'  # fora do padrao test*.py: o discover nunca o importa
+NONCE_ENV, OUT_ENV = 'ORQ_DONO_NONCE', 'ORQ_DONO_OUT'  # as do runner_testes_dono
+_UNITTEST_FLAGS = frozenset({'-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-b', '--buffer',
+                             '-c', '--catch', '--locals', '--durations'})
+_DISCOVER_OPTS = {'-s': 'start', '--start-directory': 'start', '-p': 'pattern', '--pattern': 'pattern',
+                  '-t': 'top', '--top-level-directory': 'top'}
+
+
+def unittest_spec(argv):
+    """{'start','pattern','top','names'} se o argv roda `python ... -m unittest ...`; None se nao roda.
+    Opcao do unittest que o runner do dono nao reproduz (-k, por exemplo) e recusada."""
+    argv = list(argv or [])
+    if not argv or '-m' not in argv[1:]:
+        return None
+    base = Path(argv[0]).name.lower()
+    base = base[:-4] if base.endswith('.exe') else base
+    at = argv.index('-m', 1)
+    if base not in ('python', 'python3') or argv[at + 1:at + 2] != ['unittest']:
+        return None
+    rest = argv[at + 2:]
+    spec = {'start': '.', 'pattern': 'test*.py', 'top': None, 'names': []}
+    if not rest or rest[0] == 'discover':
+        rest, positional, i = rest[1:], [], 0
+        while i < len(rest):
+            arg = rest[i]
+            if arg in _DISCOVER_OPTS and i + 1 < len(rest):
+                spec[_DISCOVER_OPTS[arg]] = rest[i + 1]
+                i += 2
+                continue
+            if arg in _UNITTEST_FLAGS:
+                i += 1
+                continue
+            if arg.startswith('-'):
+                raise ContractError('unittest option not supported by the owner runner: ' + arg[:40])
+            positional.append(arg)
+            i += 1
+        if len(positional) > 3:
+            raise ContractError('too many unittest discover arguments')
+        for key, value in zip(('start', 'pattern', 'top'), positional):
+            spec[key] = value
+        return spec
+    for arg in rest:
+        if arg in _UNITTEST_FLAGS:
+            continue
+        if arg.startswith('-'):
+            raise ContractError('unittest option not supported by the owner runner: ' + arg[:40])
+        spec['names'].append(arg)
+    return spec
+
+
+def _runner_args(spec):
+    args = ['--start', spec['start'], '--pattern', spec['pattern']]
+    if spec.get('top'):
+        args += ['--top', spec['top']]
+    for name in spec.get('names') or ():
+        args += ['--name', name]
+    return args
+
+
+def _read_marker(path, nonce):
+    """Resultado do runner do dono, ou (None, motivo) se o arquivo faltar, nao bater o nonce ou vier torto."""
+    try:
+        with open(path, 'rb') as f:
+            data = json.loads(f.read(4096).decode('utf-8'))
+    except FileNotFoundError:
+        return None, 'marcador do runner ausente (processo saiu antes do fim: os._exit/sys.exit/sinal?)'
+    except (OSError, ValueError):
+        return None, 'marcador do runner ilegivel'
+    keys = ('ran', 'failures', 'errors', 'skipped', 'expected_failures', 'unexpected_successes')
+    if type(data) is not dict or type(data.get('nonce')) is not str \
+            or not hmac.compare_digest(data['nonce'], nonce):
+        return None, 'marcador do runner com nonce errado'
+    if not all(type(data.get(k)) is int and data[k] >= 0 for k in keys):
+        return None, 'marcador do runner incompleto'
+    return {k: data[k] for k in keys}, ''
+
+
+def run_owned_tests(python, spec, cwd, timeout):
+    """Roda unittest pelo runner do dono. (codigo, texto, ms, contagem ou None, motivo)."""
+    scratch = Path(tempfile.mkdtemp(prefix='orq-dono-'))
+    try:
+        try:
+            Path(scratch).resolve().relative_to(Path(cwd).resolve())
+            raise ContractError('runner scratch dir must be outside the worktree')
+        except ValueError:
+            pass
+        out, nonce = scratch / ('r-%s.json' % secrets.token_hex(8)), secrets.token_hex(32)
+        real = [python, '-I', '-B', str(RUNNER), *_runner_args(spec)]
+        code, text, duration = _execute(real, str(cwd), timeout, {NONCE_ENV: nonce, OUT_ENV: str(out)})
+        counts, why = _read_marker(out, nonce)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return code, text, duration, counts, why
+
+
+def owned_verdict(code, counts, why, need_tests=True):
+    """(ok, linha de resumo). Passa so com codigo 0, marcador valido, falhas = erros = 0 e, se exigido,
+    ao menos 1 teste executado."""
+    if counts is None:
+        return False, '[runner do dono] FALHA: %s; codigo %s' % (why, code)
+    ok = (code == 0 and counts['failures'] == 0 and counts['errors'] == 0
+          and counts['unexpected_successes'] == 0 and (counts['ran'] >= 1 or not need_tests))
+    return ok, ('[runner do dono] %s: ran=%d failures=%d errors=%d skipped=%d; codigo %s'
+                % ('OK' if ok else 'FALHA', counts['ran'], counts['failures'], counts['errors'],
+                   counts['skipped'], code))
 
 
 def _evidence_base(attempt, deliverable, aux, kind, criterion_ids, result, ident):
@@ -267,17 +385,24 @@ def run_check(store, attempt_id, argv, cwd, *, kind, criterion_ids, timeout=300,
     if type(timeout) not in (int, float) or isinstance(timeout, bool) or timeout <= 0:
         raise ContractError('timeout must be positive')
     command, real = _clean_argv(argv, allow_inline)
+    spec = unittest_spec(command)  # unittest: resultado pelo runner do dono, nunca pelo texto
     if not isinstance(cwd, (str, Path)) or not Path(cwd).is_dir():
         raise ContractError('cwd must be an existing directory')
     with (nullcontext(conn) if conn is not None else store.transaction()) as read:
         _attempt(store, read, attempt_id)
         deliverable = current_deliverable(store, attempt_id, read)
     _bound(cwd, deliverable)
-    code, text, duration = _execute(real, str(cwd), timeout)
+    if spec is None:
+        code, text, duration = _execute(real, str(cwd), timeout)
+        ok = code == 0
+    else:
+        code, text, duration, counts, why = run_owned_tests(real[0], spec, cwd, timeout)
+        ok, line = owned_verdict(code, counts, why)
+        text = redact(text + ('\n' if text else '') + line)
     if worktrees.head(cwd) != deliverable['commit'] or _tracked_changes(cwd):
         raise ContractError('worktree changed during the check; result discarded')
     out_digest = _digest(text.encode('utf-8'))
-    result = 'pass' if code == 0 else 'fail'
+    result = 'pass' if ok else 'fail'
 
     def make_aux(attempt, deliv):
         ident = str(uuid5(UUID(attempt_id), 'check_output:%s:%s' % (deliv['digest']['value'], out_digest['value'])))
@@ -296,6 +421,131 @@ def run_check(store, attempt_id, argv, cwd, *, kind, criterion_ids, timeout=300,
 def _write_own(store, attempt_id, deliverable, make_aux, make_evidence, text):
     with store.transaction() as own:
         return _write(store, attempt_id, deliverable, make_aux, make_evidence, text, conn=own)
+
+
+ARTIFACT_VALIDATOR = {'id': 'gate_checks.check_artifacts', 'version': '1'}
+ARTIFACT_PATHS_KEY = 'fabrica:artifact_paths'  # assinado (gate_signing.SIGNED_EXTENSIONS)
+MAX_ARTIFACT_PATHS = 16
+_REL = re.compile(r'[\w.+-]+(?:/[\w.+-]+)*\Z')
+_RAN = re.compile(r'^Ran (\d+) tests? in ', re.M)
+_PYTEST_PASSED = re.compile(r'\b(\d+) passed\b')
+
+
+def artifact_paths(paths):
+    """Caminhos relativos do criterio 'artifact' (sem .., .git, absoluto, barra invertida nem segmento
+    comecando com '-', que viraria opcao do git ou do runner)."""
+    if type(paths) not in (list, tuple) or not paths or len(paths) > MAX_ARTIFACT_PATHS:
+        raise ContractError('artifact paths must be a nonempty list (max %d)' % MAX_ARTIFACT_PATHS)
+    out = []
+    for raw in paths:
+        if type(raw) is not str or not _REL.match(raw) or any(
+                p in ('.', '..') or p.startswith('-') or p.casefold().startswith('.git')
+                for p in raw.split('/')):
+            raise ContractError('invalid artifact path: %r' % str(raw)[:80])
+        if raw not in out:
+            out.append(raw)
+    return sorted(out)
+
+
+def is_test_file(rel):
+    name = rel.rsplit('/', 1)[-1]
+    return name.endswith('.py') and (name.startswith('test_') or name.endswith('_test.py'))
+
+
+def artifact_test_argv(profile_argv, rel):
+    """Comando que roda SO aquele arquivo de teste, derivado do perfil do dono: pytest recebe o
+    caminho; qualquer outro perfil vira unittest discover no diretorio do arquivo, com -p nome."""
+    argv = list(profile_argv or [])
+    head = argv[0] if argv else 'python'
+    base = Path(head).name.lower()
+    base = base[:-4] if base.endswith('.exe') else base
+    if base == 'pytest' or ('-m' in argv and argv[argv.index('-m') + 1:argv.index('-m') + 2] == ['pytest']):
+        return argv + [rel]
+    python = head if base in ('python', 'python3') else 'python'
+    folder, _, name = rel.rpartition('/')
+    # a pasta do teste e a raiz da descoberta (tests/ nao precisa ser pacote), como no perfil 'tests'
+    return [python, '-I', '-B', '-m', 'unittest', 'discover', '-s', folder or '.', '-p', name]
+
+
+def tests_ran(text):
+    """Testes executados segundo a saida (unittest 'Ran N tests' ou pytest 'N passed'); None se nao der."""
+    found = _RAN.findall(text)
+    if found:
+        return int(found[-1])
+    if re.search(r'no tests ran|collected 0 items', text):
+        return 0
+    passed = _PYTEST_PASSED.findall(text)
+    return int(passed[-1]) if passed else None
+
+
+def check_artifacts(store, attempt_id, cwd, paths, *, criterion_ids, profile_argv=None, timeout=300):
+    """Criterio 'artifact': cada caminho precisa existir (blob) no commit entregue, e cada arquivo de
+    teste Python e rodado sozinho (falha se faltar, se o comando falhar ou se 0 testes rodarem).
+
+    Uma unica Evidence kind='artifact' com os caminhos numa extensao assinada; o gate so a aceita para
+    um criterio se ela cobrir todos os caminhos dele."""
+    paths = artifact_paths(paths)
+    if not isinstance(cwd, (str, Path)) or not Path(cwd).is_dir():
+        raise ContractError('cwd must be an existing directory')
+    with store.transaction() as read:
+        _attempt(store, read, attempt_id)
+        deliverable = current_deliverable(store, attempt_id, read)
+    _bound(cwd, deliverable)
+    commit, base = deliverable['commit'], deliverable.get('base_commit')
+    lines, ok, start = [], True, time.monotonic()
+    present = []
+    for rel in paths:
+        kind = subprocess.run(['git', 'cat-file', '-t', '%s:%s' % (commit, rel)], cwd=str(cwd),
+                              capture_output=True, text=True, timeout=120)
+        if kind.returncode != 0 or kind.stdout.strip() != 'blob':
+            ok = False
+            lines.append('FALTA: %s nao existe no commit entregue %s' % (rel, commit[:12]))
+            continue
+        new = base and subprocess.run(['git', 'cat-file', '-e', '%s:%s' % (base, rel)], cwd=str(cwd),
+                                      capture_output=True, timeout=120).returncode != 0
+        lines.append('OK: %s presente no commit entregue (%s)' % (rel, 'novo' if new else 'ja existia na base'))
+        present.append(rel)
+    for rel in present:
+        if not is_test_file(rel):
+            continue
+        command, real = _clean_argv(artifact_test_argv(profile_argv, rel))
+        spec = unittest_spec(command)
+        if spec is None:
+            # pytest: a contagem ainda vem do texto (limite documentado; o revisor confere o teste)
+            code, text, _ = _execute(real, str(cwd), timeout)
+            ran = tests_ran(text)
+            good, line = code == 0 and bool(ran), '[pytest: contagem pelo texto da saida]'
+        else:
+            code, text, _, counts, why = run_owned_tests(real[0], spec, cwd, timeout)
+            good, line = owned_verdict(code, counts, why)
+            ran = counts['ran'] if counts else None
+        ok = ok and good
+        lines.append('%s: %s rodado sozinho, codigo %s, testes executados: %s%s'
+                     % ('OK' if good else 'FALHA', rel, code, 'desconhecido' if ran is None else ran,
+                        '' if good else (' (0 testes rodaram)' if ran == 0 else '')))
+        lines.append(text[-2000:])
+        lines.append(line)
+    if worktrees.head(cwd) != commit or _tracked_changes(cwd):
+        raise ContractError('worktree changed during the artifact check; result discarded')
+    text = redact('\n'.join(lines))
+    out_digest = _digest(text.encode('utf-8'))
+    result = 'pass' if ok else 'fail'
+    duration = int((time.monotonic() - start) * 1000)
+
+    def make_aux(attempt, deliv):
+        ident = str(uuid5(UUID(attempt_id), 'artifact_output:%s:%s' % (deliv['digest']['value'], out_digest['value'])))
+        return _artifact(attempt, 'check_output', ident, 'check_output/%s/%s' % (attempt_id, ident),
+                         out_digest, ARTIFACT_VALIDATOR['id'], len(text.encode('utf-8')))
+
+    def make_evidence(attempt, deliv, aux):
+        key = json.dumps(['artifact', paths, deliv['digest']['value'], result, out_digest['value'],
+                          sorted(criterion_ids)])
+        ev = _evidence_base(attempt, deliv, aux, 'artifact', criterion_ids, result,
+                            str(uuid5(UUID(attempt_id), key)))
+        ev.update(validator=dict(ARTIFACT_VALIDATOR), command=['artifact-check', *paths],
+                  exit_code=0 if ok else 1, duration_ms=duration, extensions={ARTIFACT_PATHS_KEY: paths})
+        return ev
+    return _write_own(store, attempt_id, deliverable, make_aux, make_evidence, text)
 
 
 def record_review(store, attempt_id, reviewer_id, result, criterion_ids, notes, *, kind='review',

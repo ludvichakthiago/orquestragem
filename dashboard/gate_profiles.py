@@ -105,3 +105,11 @@ def run_profile(store, attempt_id, project, profile, worktree_path, criterion_id
     chosen = get(project, profile, path)
     return gate_checks.run_check(store, attempt_id, chosen['argv'], worktree_path, kind=chosen['kind'],
                                  criterion_ids=criterion_ids, timeout=chosen['timeout'], allow_inline=False)
+
+
+def run_artifacts(store, attempt_id, project, profile, worktree_path, criterion_ids, paths, *, path=None):
+    """Criterio 'artifact' (ou check --require-path): existencia no commit entregue e cada arquivo de
+    teste rodado sozinho com o interpretador do perfil do dono."""
+    chosen = get(project, profile, path)
+    return gate_checks.check_artifacts(store, attempt_id, worktree_path, paths, criterion_ids=criterion_ids,
+                                       profile_argv=chosen['argv'], timeout=chosen['timeout'])

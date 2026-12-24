@@ -21,8 +21,36 @@ MODEL_PROFILES = {
     'gemma4:12b': (9500, 3000, False),
     'qwen3.5:9b': (7800, 2500, False),
     'qwen3.5:4b': (4200, 2000, False),
+    # MoE 30B com ~3B ativos por token: 18 GB no `ollama list`; ocupa a GPU quase toda, roda sozinho
+    'qwen3:30b-a3b': (18500, 4000, True),
 }
 EXTERNAL_PROFILE = (0, 500, False)
+
+# Coder local (dev mecanico): o padrao e a allowlist dos modelos locais instalados que podem ser o
+# executor. `dispatch --mechanical --model X` escolhe outro da lista; qualquer nome fora dela e recusado.
+# O perfil de VRAM/RAM de cada um vem de MODEL_PROFILES (todo coder precisa ter perfil medido).
+CODER_DEFAULT = 'qwen2.5-coder:14b'
+CODER_MODELS = {
+    'qwen2.5-coder:14b': 'denso 14B, ~9 GB no disco; cabe junto de um modelo pequeno',
+    'qwen3:30b-a3b': 'MoE 30B (3B ativos), ~18 GB no disco; pesado, exige a GPU so para ele',
+}
+
+
+def coder_model(name=None):
+    """Nome do coder local: o padrao, ou `name` se estiver na allowlist. Fora dela => ValueError."""
+    if name is None:
+        return CODER_DEFAULT
+    if type(name) is not str or name not in CODER_MODELS or name not in MODEL_PROFILES:
+        raise ValueError('modelo coder local fora da allowlist (%s): %r'
+                         % (', '.join(sorted(CODER_MODELS)), name))
+    return name
+
+
+def coder_profiles():
+    """Allowlist com o perfil de recursos de cada coder (para o CLI, o painel e a doc)."""
+    return {name: {'vram_mb': MODEL_PROFILES[name][0], 'ram_mb': MODEL_PROFILES[name][1],
+                   'heavy': MODEL_PROFILES[name][2], 'note': note, 'default': name == CODER_DEFAULT}
+            for name, note in CODER_MODELS.items()}
 WARN_RATIO = 0.8
 
 

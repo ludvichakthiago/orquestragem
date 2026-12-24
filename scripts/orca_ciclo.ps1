@@ -7,6 +7,11 @@
 #           e faz wsl.exe -t Ubuntu-24.04.
 # Dono unico do gateway Hermes: este guardiao. O monitor de VRAM nao inicia nem para o gateway
 # (a deteccao de janela dele trata o Orca minimizado como fechado e brigaria com este ciclo).
+#   -ModoJogo     liga o modo jogo: grava modo-jogo.json no EstadoDir e o -Watch trata como Orca
+#                 fechado (mesmo debounce, mesma protecao de tarefa do motor; -Forcar ignora a protecao).
+#   -SairModoJogo apaga a marca; o -Watch sobe tudo de novo se o Orca estiver aberto.
+#                 A marca nao sobrevive a reinicializacao: anterior ao boot atual e descartada.
+#   -InstalarAtalhos cria os atalhos "Modo jogo" e "Voltar da fabrica" (padrao: Area de Trabalho).
 #   -DryRun so imprime o que faria. Sem nenhum modo, apenas define funcoes (testes).
 # Arquivo ASCII e sem BOM de proposito (PowerShell 5.1 le sem BOM como ANSI).
 param(
@@ -14,6 +19,12 @@ param(
     [switch] $Watch,
     [switch] $Stop,
     [switch] $DryRun,
+    [switch] $ModoJogo,
+    [switch] $SairModoJogo,
+    [switch] $Forcar,
+    [switch] $Notificar,
+    [switch] $InstalarAtalhos,
+    [string] $AtalhosDir = '',
     [int] $DebounceSegundos = 20,
     [int] $IntervaloSegundos = 5,
     [int] $MaxIteracoes = 0,
@@ -146,6 +157,37 @@ function ConvertTo-CicloJson {
     return ($Estado | ConvertTo-Json -Depth 5)
 }
 
+# Modo jogo vale so se foi ligado depois do boot atual: reiniciar o PC devolve a fabrica
+# por padrao (o Orca abre no logon e a fabrica volta sem precisar do atalho).
+# Marca sem data legivel e tratada como valida (falha segura: nao acorda a GPU sozinha).
+function Test-ModoJogoValido {
+    param($Marca, $Boot)
+    if ($null -eq $Marca -or -not $Marca.ativo) { return $false }
+    if ($null -eq $Boot) { return $true }
+    $desde = [datetime]::MinValue
+    if (-not [datetime]::TryParse([string]$Marca.desde, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$desde)) { return $true }
+    return ($desde.ToUniversalTime() -ge ([datetime]$Boot).ToUniversalTime())
+}
+
+# Entrada efetiva do ciclo: com modo jogo valido, o Orca conta como fechado.
+# A protecao de tarefa do motor so cai com -Forcar gravado na marca.
+function Get-CicloEntrada {
+    param([bool] $OrcaAberto, [bool] $ModoJogo, [bool] $Forcar, [bool] $TarefaMotorRodando)
+    $aberto = $OrcaAberto -and -not $ModoJogo
+    $motor = $TarefaMotorRodando -and -not ($ModoJogo -and $Forcar)
+    return @{ aberto = $aberto; motor = $motor }
+}
+
+# Atalhos da Area de Trabalho: powershell oculto chamando este script.
+function Get-AtalhosSpec {
+    param([string] $Script, [string] $PowerShell = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+    $base = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Script`""
+    return @(
+        @{ nome = 'Modo jogo'; alvo = $PowerShell; args = "$base -ModoJogo -Notificar"; descricao = 'Pausa a fabrica (painel, gateway, Ollama, WSL) para liberar a GPU; o Orca continua aberto.' },
+        @{ nome = 'Voltar da fabrica'; alvo = $PowerShell; args = "$base -SairModoJogo -Notificar"; descricao = 'Sai do modo jogo: o guardiao sobe a fabrica de novo com o Orca aberto.' }
+    )
+}
+
 # ---------- Efeitos colaterais ----------
 
 function Write-Sem-Bom {
@@ -198,8 +240,82 @@ function Save-Ciclo {
     Write-Sem-Bom -Caminho (Join-Path $EstadoDir 'ciclo.json') -Texto (ConvertTo-CicloJson $obj)
 }
 
+function Get-ModoJogoCaminho { return (Join-Path $EstadoDir 'modo-jogo.json') }
+
+function Read-ModoJogo {
+    $f = Get-ModoJogoCaminho
+    if (!(Test-Path -LiteralPath $f)) { return $null }
+    try { return (Get-Content -LiteralPath $f -Raw | ConvertFrom-Json) } catch { return @{ ativo = $true; desde = ''; forcar = $false } }
+}
+
+$script:BootEm = $null
+function Get-BootEm {
+    if ($null -eq $script:BootEm) {
+        try { $script:BootEm = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { return $null }
+    }
+    return $script:BootEm
+}
+
+# Marca atual ja validada contra o boot; marca de um boot anterior e apagada.
+function Get-ModoJogoAtual {
+    $m = Read-ModoJogo
+    if ($null -eq $m) { return @{ ativo = $false; forcar = $false } }
+    if (-not (Test-ModoJogoValido -Marca $m -Boot (Get-BootEm))) {
+        if (-not $DryRun) { Remove-Item -LiteralPath (Get-ModoJogoCaminho) -Force -ErrorAction SilentlyContinue }
+        Write-Host 'Modo jogo de um boot anterior: descartado, a fabrica volta.'
+        return @{ ativo = $false; forcar = $false }
+    }
+    return @{ ativo = $true; forcar = [bool]$m.forcar }
+}
+
+function Show-Aviso {
+    param([string] $Texto)
+    Write-Host $Texto
+    if (-not $Notificar) { return }
+    try { (New-Object -ComObject WScript.Shell).Popup($Texto, 6, 'Orquestragem', 64) | Out-Null } catch { }
+}
+
+function Invoke-ModoJogo {
+    $obj = @{ ativo = $true; desde = (Get-Date).ToUniversalTime().ToString('o'); forcar = [bool]$Forcar }
+    if ($DryRun) { Write-Host "[DryRun] gravaria $(Get-ModoJogoCaminho): $(ConvertTo-CicloJson $obj)"; return }
+    Write-Sem-Bom -Caminho (Get-ModoJogoCaminho) -Texto (ConvertTo-CicloJson $obj)
+    $msg = "Modo jogo ligado. Em ~$DebounceSegundos s o guardiao para painel, monitor, gateway, keepalive, descarrega o Ollama e desliga o WSL."
+    if (-not $Forcar -and (Test-TarefaMotorRodando)) {
+        $msg = 'Modo jogo ligado, mas ha tarefa do motor em execucao: o guardiao espera ela terminar. Para encerrar mesmo assim: orca_ciclo.ps1 -ModoJogo -Forcar.'
+    }
+    Show-Aviso $msg
+}
+
+function Invoke-SairModoJogo {
+    if ($DryRun) { Write-Host "[DryRun] apagaria $(Get-ModoJogoCaminho)"; return }
+    Remove-Item -LiteralPath (Get-ModoJogoCaminho) -Force -ErrorAction SilentlyContinue
+    Show-Aviso 'Modo jogo desligado. Com o Orca aberto, o guardiao sobe a fabrica de novo em alguns segundos.'
+}
+
+function Install-Atalhos {
+    param([string] $Destino = $AtalhosDir, [string] $Script = (Join-Path $PSScriptRoot 'orca_ciclo.ps1'))
+    if (-not $Destino) { $Destino = [Environment]::GetFolderPath('Desktop') }
+    $alvoScript = $Script
+    $sh = New-Object -ComObject WScript.Shell
+    $feitos = @()
+    foreach ($a in (Get-AtalhosSpec -Script $alvoScript)) {
+        $lnk = Join-Path $Destino ($a.nome + '.lnk')
+        if ($DryRun) { Write-Host "[DryRun] criaria $lnk -> $($a.alvo) $($a.args)"; continue }
+        $s = $sh.CreateShortcut($lnk)
+        $s.TargetPath = $a.alvo
+        $s.Arguments = $a.args
+        $s.WorkingDirectory = $script:Raiz
+        $s.WindowStyle = 7
+        $s.Description = $a.descricao
+        $s.Save()
+        $feitos += $lnk
+    }
+    return $feitos
+}
+
 function Invoke-CicloStart {
     if (-not (Test-OrcaAberto)) { Write-Host 'Orca fechado: nada a subir.'; return }
+    if ((Get-ModoJogoAtual).ativo) { Write-Host 'Modo jogo ligado: nada a subir (use -SairModoJogo).'; return }
     $lista = @()
     $painelJa = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match 'dashboard[\\/]painel_local\.py' }
@@ -434,25 +550,46 @@ function Invoke-CicloSaude {
     return $novos
 }
 
+# Uma volta do -Watch. $Estado guarda fechadoDesde e avisou entre voltas. Devolve a acao.
+function Invoke-CicloPasso {
+    param([hashtable] $Estado, [datetime] $Agora = (Get-Date))
+    $orca = Test-OrcaAberto
+    $jogo = Get-ModoJogoAtual
+    if ($jogo.ativo -ne [bool]$Estado.jogo) {
+        Write-Host "$($Agora.ToString('o')) modo jogo $(if ($jogo.ativo) { 'ligado' } else { 'desligado' })"
+        $Estado.jogo = $jogo.ativo; $Estado.avisou = $false
+    }
+    $aberto = (Get-CicloEntrada -OrcaAberto $orca -ModoJogo $jogo.ativo -Forcar $jogo.forcar -TarefaMotorRodando $false).aberto
+    $Estado.fechadoDesde = Get-FechadoDesde -OrcaAberto $aberto -FechadoDesdeAtual $Estado.fechadoDesde -Agora $Agora
+    $pids = @(Get-PidsVivos)
+    $motor = $false
+    if (-not $aberto) {
+        $motor = (Get-CicloEntrada -OrcaAberto $orca -ModoJogo $jogo.ativo -Forcar $jogo.forcar -TarefaMotorRodando (Test-TarefaMotorRodando)).motor
+    }
+    $d = Get-CicloAcao -OrcaAberto $aberto -FechadoDesde $Estado.fechadoDesde -Agora $Agora -DebounceSegundos $DebounceSegundos -Pids $pids -TarefaMotorRodando $motor -Ativo ([bool](Read-Ciclo).ativo)
+    switch ($d.acao) {
+        'Subir' { Invoke-CicloStart }
+        'Nada' { if ($aberto) { Invoke-CicloSaude -Agora $Agora | Out-Null } }
+        'Parar' { Invoke-CicloStop; $Estado.fechadoDesde = $null; $Estado.avisou = $false }
+        'AdiarTarefaMotor' {
+            if (-not $Estado.avisou) {
+                $extra = ''
+                if ($jogo.ativo) { $extra = ' (modo jogo: use -ModoJogo -Forcar para encerrar mesmo assim)' }
+                Write-Host "AVISO: $($d.motivo)$extra"; $Estado.avisou = $true
+            }
+        }
+    }
+    return $d.acao
+}
+
 function Invoke-CicloWatch {
     $mutex = New-Object Threading.Mutex($false, 'Local\OrquestragemCiclo')
     if (-not $mutex.WaitOne(0)) { Write-Host 'Outro -Watch ja esta rodando.'; return }
     try {
-        $fechadoDesde = $null; $i = 0; $avisou = $false
+        $estado = @{ fechadoDesde = $null; avisou = $false; jogo = $false }
+        $i = 0
         while ($true) {
-            $aberto = Test-OrcaAberto
-            $agora = Get-Date
-            $fechadoDesde = Get-FechadoDesde -OrcaAberto $aberto -FechadoDesdeAtual $fechadoDesde -Agora $agora
-            $pids = @(Get-PidsVivos)
-            $motor = $false
-            if (-not $aberto) { $motor = Test-TarefaMotorRodando }
-            $d = Get-CicloAcao -OrcaAberto $aberto -FechadoDesde $fechadoDesde -Agora $agora -DebounceSegundos $DebounceSegundos -Pids $pids -TarefaMotorRodando $motor -Ativo ([bool](Read-Ciclo).ativo)
-            switch ($d.acao) {
-                'Subir' { Invoke-CicloStart }
-                'Nada' { if ($aberto) { Invoke-CicloSaude -Agora $agora | Out-Null } }
-                'Parar' { Invoke-CicloStop; $fechadoDesde = $null; $avisou = $false }
-                'AdiarTarefaMotor' { if (-not $avisou) { Write-Host "AVISO: $($d.motivo)"; $avisou = $true } }
-            }
+            Invoke-CicloPasso -Estado $estado -Agora (Get-Date) | Out-Null
             $i++
             if ($MaxIteracoes -gt 0 -and $i -ge $MaxIteracoes) { break }
             Start-Sleep -Seconds $IntervaloSegundos
@@ -463,3 +600,6 @@ function Invoke-CicloWatch {
 if ($Start) { Invoke-CicloStart }
 elseif ($Stop) { Invoke-CicloStop }
 elseif ($Watch) { Invoke-CicloWatch }
+elseif ($ModoJogo) { Invoke-ModoJogo }
+elseif ($SairModoJogo) { Invoke-SairModoJogo }
+elseif ($InstalarAtalhos) { Install-Atalhos | ForEach-Object { Write-Host "Atalho: $_" } }

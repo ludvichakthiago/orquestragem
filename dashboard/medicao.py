@@ -110,4 +110,71 @@ def external_usage(measured, reservations_usage):
     r_r = _num(reservations_usage.get("ram_used_mb"), "ram_used_mb")
     vram, ram = m_v - r_v, m_r - r_r
     clamped = vram < 0 or ram < 0
-    return {"vram_used_mb": max(vram, 0), "ram_used_mb": max(ram, 0), "clamped": clamped}
+    out = {"vram_used_mb": max(vram, 0), "ram_used_mb": max(ram, 0), "clamped": clamped}
+    for key in ("vram_total_mb", "ram_total_mb"):  # host totals: the real ceiling for capacity
+        if measured.get(key) is not None:
+            out[key] = _num(measured[key], "measured." + key)
+    return out
+
+
+# ---------------------------------------------------------------- WSL (Ollama inside the VM)
+
+WSL_DISTRO = "Ubuntu-24.04"
+_WSL_CONFIG = os.path.join(os.path.expanduser("~"), ".wslconfig")
+
+
+def _wsl_cap(path=None):
+    """memory= of [wsl2] in .wslconfig, in MB; None if absent or unreadable."""
+    import configparser
+    import re
+    cfg = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+    try:
+        cfg.read(path or _WSL_CONFIG, encoding="utf-8-sig")
+        cap = re.fullmatch(r"(\d{1,7})\s*(MB|GB)", cfg.get("wsl2", "memory").strip(), re.I)
+    except (configparser.Error, OSError, ValueError):
+        return None
+    if not cap or not int(cap[1]):
+        return None
+    return int(cap[1]) * (1024 if cap[2].upper() == "GB" else 1)
+
+
+def _tasklist(image, run):
+    """Working set (MB) of the first process with this image name, or None if not running."""
+    import csv
+    import re
+    try:
+        out = run(["tasklist", "/FI", "IMAGENAME eq " + image, "/FO", "CSV", "/NH"], _TIMEOUT)
+    except Exception:
+        return None
+    for row in csv.reader((out or "").splitlines()):
+        if len(row) == 5 and row[0].lower() == image.lower():
+            digits = re.sub(r"\D", "", row[4])
+            return int(digits) // 1024 if 0 < len(digits) <= 15 else 0
+    return None
+
+
+def _mem_available(run):
+    """MemAvailable inside the distro, in MB (best-effort)."""
+    try:
+        out = run(["wsl", "-d", WSL_DISTRO, "--", "grep", "MemAvailable", "/proc/meminfo"], _TIMEOUT)
+    except Exception:
+        return None
+    parts = (out or "").split()
+    if len(parts) >= 2 and parts[0] == "MemAvailable:" and parts[1].isascii() and parts[1].isdigit():
+        return int(parts[1]) // 1024
+    return None
+
+
+def wsl_ollama(run=None, config=None):
+    """VM memory when Ollama is served by WSL (vmmemWSL running, no Windows ollama.exe), else None.
+
+    {'cap_mb': .wslconfig memory, 'vm_used_mb': vmmemWSL working set, 'available_mb': MemAvailable}.
+    Each field is best-effort (None when unknown). Never starts the distro: MemAvailable is read
+    only when the VM is already running."""
+    if run is None and os.name != "nt":
+        return None
+    run = run or _default_run
+    vm_used = _tasklist("vmmemWSL", run)
+    if vm_used is None or _tasklist("ollama.exe", run) is not None:
+        return None
+    return {"cap_mb": _wsl_cap(config), "vm_used_mb": vm_used, "available_mb": _mem_available(run)}

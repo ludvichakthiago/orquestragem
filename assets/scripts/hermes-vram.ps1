@@ -65,6 +65,126 @@ function Get-HermesRetryDelay {
     $exponent=[Math]::Min($Failures-1, 16)
     [int][Math]::Min([double]$BaseSeconds*[Math]::Pow(2,$exponent), [double]$MaxSeconds)
 }
+# Factory guard. Ollama /api/ps omits a model that is still loading, so an empty
+# list does not mean an idle GPU: warming the manager then evicts the gestor or
+# the dispatcher's coder mid-load. The monitor yields to the factory baton, to
+# live Attempts, to Hermes CLIs on another model and to VRAM already in use.
+$script:HermesDefaultModel='qwen3.5:9b-hermes-fast'
+$script:HermesFactoryQuery=@'
+import json, pathlib, sqlite3, sys
+out = {'holder': None, 'model': None, 'live': 0}
+try:
+    path = pathlib.Path(sys.argv[1])
+    if path.is_file():
+        db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+        try:
+            row = db.execute('SELECT holder, model FROM gpu_owner WHERE id=1').fetchone()
+            if row:
+                out['holder'], out['model'] = row
+        except sqlite3.Error:
+            pass
+        try:
+            out['live'] = db.execute("SELECT count(*) FROM contract_objects WHERE kind='Attempt' AND "
+                                     "json_extract(data, '$.state') IN ('prepared', 'dispatched', 'running')").fetchone()[0]
+        except sqlite3.Error:
+            pass
+        db.close()
+    print(json.dumps(out))
+except Exception:
+    print('null')
+'@
+# Pure decision. Returns why the action must not run, or nothing.
+# baton/attempt: the dispatcher owns the GPU, so never warm nor unload.
+# cli/vram: a load is in progress elsewhere, so never warm (unloads still apply).
+function Get-HermesBlockReason {
+    param(
+        [hashtable] $Action,
+        [object] $Factory,
+        [string[]] $CliModels,
+        [object[]] $Loaded,
+        [double] $UsedMiB = -1,
+        [double] $TotalMiB = -1,
+        [double] $NeedBytes = 0
+    )
+    if ($Factory -and $Factory.holder) { return 'baton' }
+    if ($Factory -and [int]$Factory.live -gt 0) { return 'attempt' }
+    if ($Action -and $Action.keep_alive -eq 0) { return }
+    if (@($CliModels | Where-Object { $_ }).Count) { return 'cli' }
+    if ($Action -and !@($Loaded).Count -and $UsedMiB -ge 0 -and $TotalMiB -gt 0 -and $NeedBytes -gt 0 -and
+        $UsedMiB -gt ($TotalMiB - $NeedBytes/1MB)) { return 'vram' }
+}
+# Models requested with -m/--model by Hermes CLI command lines, other than the default.
+function Get-HermesCliModels {
+    param([string[]] $CommandLines, [string] $DefaultModel = $script:HermesDefaultModel)
+    foreach ($line in $CommandLines) {
+        if (!$line -or $line -notmatch '(?i)hermes(\.exe|_cli)') { continue }
+        foreach ($m in [regex]::Matches($line,'(?:^|\s)(?:-m|--model)(?:=|\s+)(?:"([^"]+)"|''([^'']+)''|(\S+))')) {
+            $value=@($m.Groups[1].Value,$m.Groups[2].Value,$m.Groups[3].Value) | Where-Object { $_ } | Select-Object -First 1
+            # python -m hermes_cli.main is the module flag, not a model.
+            if (!$value -or $value -match '(?i)^hermes(_cli)?([.]|$)' -or $value -eq $DefaultModel) { continue }
+            $value
+        }
+    }
+}
+function ConvertFrom-HermesNvidiaSmi {
+    param([string[]] $Lines)
+    $used=0.0; $total=0.0; $seen=$false
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*(\d+)\s*,\s*(\d+)\s*$') { $used+=[double]$Matches[1]; $total+=[double]$Matches[2]; $seen=$true }
+    }
+    if ($seen) { @($used,$total) }
+}
+function Get-HermesModelNeedBytes {
+    param([string] $Model, [object[]] $Tags)
+    $tag=$Tags | Where-Object name -eq $Model | Select-Object -First 1
+    $size=if ($tag -and [double]$tag.size -gt 0) { [double]$tag.size } else { 8GB }
+    # Runner, KV cache and context overhead beyond the weights.
+    $size+1GB
+}
+function Get-HermesFactoryState {
+    param(
+        [string] $DbPath = (Join-Path $env:LOCALAPPDATA 'hermes\state\painel-tarefas.sqlite'),
+        [string] $Python = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe')
+    )
+    if (!(Test-Path -LiteralPath $DbPath -PathType Leaf) -or !(Test-Path -LiteralPath $Python -PathType Leaf)) { return }
+    $ErrorActionPreference='Continue'
+    $text=$script:HermesFactoryQuery | & $Python -I -B - $DbPath 2>$null
+    $state=($text | Select-Object -Last 1) | ConvertFrom-Json
+    if ($state) { $state }
+}
+function Get-HermesCliCommandLines {
+    @(Get-CimInstance Win32_Process -Filter "Name='hermes.exe' OR Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+        ForEach-Object { [string]$_.CommandLine })
+}
+function Get-HermesGpuMemory {
+    $smi=Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+    if (!$smi) { return }
+    $ErrorActionPreference='Continue'
+    ConvertFrom-HermesNvidiaSmi -Lines @(& $smi.Source --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>$null)
+}
+function Get-HermesModelTags {
+    if (!$script:client) { return }
+    $request=$script:client.GetStringAsync('tags')
+    if ($request.Wait(2000)) { ($request.Result | ConvertFrom-Json).models }
+}
+# Gathers the facts best-effort and never throws: a failed probe counts as no block.
+function Get-HermesGuardReason {
+    param([hashtable] $Action, [object[]] $Loaded)
+    try {
+        $factory=$null; $cli=@(); $used=-1; $total=-1; $need=0
+        try { $factory=Get-HermesFactoryState } catch {}
+        $early=Get-HermesBlockReason -Action $Action -Factory $factory -Loaded $Loaded
+        if ($early -or ($Action -and $Action.keep_alive -eq 0)) { return $early }
+        try { $cli=@(Get-HermesCliModels -CommandLines @(Get-HermesCliCommandLines)) } catch {}
+        if ($Action -and !@($Loaded).Count -and !$cli.Count) {
+            try { $gpu=@(Get-HermesGpuMemory); if ($gpu.Count -eq 2) { $used=$gpu[0]; $total=$gpu[1] } } catch {}
+            $tags=$null
+            try { $tags=@(Get-HermesModelTags) } catch {}
+            $need=Get-HermesModelNeedBytes -Model $Action.model -Tags $tags
+        }
+        Get-HermesBlockReason -Action $Action -Factory $factory -CliModels $cli -Loaded $Loaded -UsedMiB $used -TotalMiB $total -NeedBytes $need
+    } catch { return }
+}
 # Allow tests to import the policy without starting a monitor, WSL or Ollama.
 # Missing or disabled task means the Orca guardian owns the keepalive: never throw.
 function Get-HermesKeepAliveStep($State) {
@@ -304,6 +424,12 @@ while ($true) {
             }
         }
         $action=Get-HermesModelAction -OrcaOpen $warm -Policy $policy -Loaded $loaded
+        # Step aside for the factory or a load in progress: no warm, no unload,
+        # no closed-state cleanup. $owned stays set, so the next poll re-checks.
+        if (($action -or !$warm) -and (Get-HermesGuardReason -Action $action -Loaded $loaded)) {
+            $failures=0
+            continue
+        }
         if (!$action) {
             $failures=0
             if (!$warm) {

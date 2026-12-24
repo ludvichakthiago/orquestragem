@@ -49,6 +49,13 @@ def subject(catalog, task_id):
 CHECK_KINDS = ('test', 'build', 'security')
 ATTESTATIONS = ('review', 'report', 'acceptance')  # independent human/agent statements
 CHECK_VALIDATOR, REVIEW_VALIDATOR = 'gate_checks.run_check', 'gate_checks.record_review'
+ARTIFACT_KIND, ARTIFACT_VALIDATOR = 'artifact', 'gate_checks.check_artifacts'
+ARTIFACT_PATHS_KEY = 'fabrica:artifact_paths'
+
+
+def artifact_paths_of(ev):
+    paths = (ev.get('extensions') or {}).get(ARTIFACT_PATHS_KEY)
+    return set(paths) if isinstance(paths, list) and all(type(p) is str for p in paths) else set()
 
 
 def _trusted(catalog, ev, attempt):
@@ -61,6 +68,12 @@ def _trusted(catalog, ev, attempt):
     if not gate_signing.verify(ev):
         return False
     validator = ev.get('validator', {}).get('id')
+    if ev['kind'] == ARTIFACT_KIND:  # existencia no commit entregue + teste novo rodado sozinho
+        out = catalog.get(ev.get('output_ref'), {})
+        return (validator == ARTIFACT_VALIDATOR and bool(ev.get('command')) and 'exit_code' in ev
+                and (ev['result'] != 'pass' or ev['exit_code'] == 0) and bool(artifact_paths_of(ev))
+                and out.get('kind') == 'Artifact' and out['data']['kind'] == 'check_output'
+                and out['data']['attempt_id'] == attempt['id'])
     if ev['kind'] in CHECK_KINDS:
         out = catalog.get(ev.get('output_ref'), {})
         return (validator == CHECK_VALIDATOR and bool(ev.get('command')) and 'exit_code' in ev
@@ -131,8 +144,11 @@ def _evaluate(catalog, project_id, task_id, agents=None):
     strict = task['kind'] in ('implementation', 'maintenance')
     used = []
 
-    def need(criterion, kind):
+    def need(criterion, kind, paths=None):
         ev = latest.get((criterion, kind))
+        if kind == ARTIFACT_KIND and ev is not None and ev['result'] == 'pass' \
+                and not set(paths or ()) <= artifact_paths_of(ev):
+            ev = None  # o check de artefato precisa cobrir TODOS os caminhos do criterio
         if ev is not None and ev['result'] == 'pass':
             used.append(ev['id'])
         elif ev is not None and ev['result'] == 'fail':
@@ -144,11 +160,13 @@ def _evaluate(catalog, project_id, task_id, agents=None):
     for criterion in task['acceptance_criteria']:
         for kind in criterion['required_evidence_kinds']:
             required.add((criterion['id'], kind))
-            need(criterion['id'], kind)
-    if strict:
-        for (criterion, kind), ev in latest.items():
-            if kind != 'review' and (criterion, kind) not in required and ev['result'] == 'fail':
-                result['failed'].append({'criterion_id': criterion, 'kind': kind, 'evidence_id': ev['id']})
+            need(criterion['id'], kind, criterion.get('paths'))
+    # Evidence 'artifact' fora dos criterios artifact (check --require-path): a mais nova reprovada de um
+    # criterio reprova em qualquer tipo de tarefa; so outra Evidence artifact aprovada a substitui.
+    for (criterion, kind), ev in latest.items():
+        if (strict or kind == ARTIFACT_KIND) and kind != 'review' and (criterion, kind) not in required \
+                and ev['result'] == 'fail':
+            result['failed'].append({'criterion_id': criterion, 'kind': kind, 'evidence_id': ev['id']})
     # Nobody approves their own work: every task kind needs an independent review of the current
     # deliverable, and the newest review must cover every criterion (or be an explicit overall review).
     reviews = sorted((e for e in current if e['kind'] == 'review'), key=lambda e: (e['created_at'], e['id']))

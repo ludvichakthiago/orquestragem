@@ -179,6 +179,93 @@ try {
 } finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
 $script:n += 7
 
+# Modo jogo: validade pelo boot e entrada efetiva (logica pura).
+$boot = [datetime]'2026-12-23T08:00:00Z'
+if (-not (Test-ModoJogoValido @{ ativo = $true; desde = '2026-12-23T09:00:00.0000000Z' } $boot)) { throw 'Marca do boot atual vale' }
+if (Test-ModoJogoValido @{ ativo = $true; desde = '2026-12-22T23:00:00.0000000Z' } $boot) { throw 'Marca de boot anterior nao vale' }
+if (Test-ModoJogoValido $null $boot) { throw 'Sem marca nao vale' }
+if (Test-ModoJogoValido @{ ativo = $false; desde = '2026-12-23T09:00:00.0000000Z' } $boot) { throw 'Marca inativa' }
+if (-not (Test-ModoJogoValido @{ ativo = $true; desde = 'lixo' } $boot)) { throw 'Data ilegivel mantem o modo jogo' }
+if (-not (Test-ModoJogoValido @{ ativo = $true; desde = '2026-12-22T23:00:00Z' } $null)) { throw 'Sem boot conhecido mantem' }
+$e = Get-CicloEntrada -OrcaAberto $true -ModoJogo $true -Forcar $false -TarefaMotorRodando $true
+if ($e.aberto -or -not $e.motor) { throw 'Modo jogo fecha o Orca e mantem a protecao do motor' }
+$e = Get-CicloEntrada -OrcaAberto $true -ModoJogo $true -Forcar $true -TarefaMotorRodando $true
+if ($e.aberto -or $e.motor) { throw '-Forcar derruba a protecao do motor' }
+$e = Get-CicloEntrada -OrcaAberto $false -ModoJogo $false -Forcar $true -TarefaMotorRodando $true
+if (-not $e.motor) { throw '-Forcar sem modo jogo nao vale' }
+$e = Get-CicloEntrada -OrcaAberto $true -ModoJogo $false -Forcar $false -TarefaMotorRodando $false
+if (-not $e.aberto) { throw 'Sem modo jogo o Orca aberto conta' }
+$sp = @(Get-AtalhosSpec -Script 'C:\x\orca_ciclo.ps1' -PowerShell 'ps.exe')
+if (($sp | ForEach-Object { $_.nome }) -join '|' -ne 'Modo jogo|Voltar da fabrica') { throw 'Nomes dos atalhos' }
+if ($sp[0].args -notmatch '-WindowStyle Hidden' -or $sp[0].args -notmatch '-File "C:\\x\\orca_ciclo\.ps1" -ModoJogo' -or $sp[1].args -notmatch '-SairModoJogo') { throw "Args dos atalhos: $($sp[0].args)" }
+$script:n += 13
+
+# Invoke-CicloPasso com mocks: a marca do modo jogo dirige parar e subir.
+$EstadoDir = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-jogo-" + [guid]::NewGuid().ToString('N'))
+$script:orca = $true; $script:motorRodando = $false; $script:acoes = @()
+function Test-OrcaAberto { $script:orca }
+function Test-TarefaMotorRodando { $script:motorRodando }
+function Get-PidsVivos { @() }
+function Get-BootEm { [datetime]'2000-01-01T00:00:00Z' }
+function Invoke-CicloStart { $script:acoes += 'start'; Save-Ciclo -Processos @() -Ativo $true }
+function Invoke-CicloStop { $script:acoes += 'stop'; Save-Ciclo -Processos @() -Ativo $false }
+function Invoke-CicloSaude { param([datetime] $Agora) $script:acoes += 'saude' }
+function Invoke-Voltas($estado, $de, $ate) { for ($s = $de; $s -le $ate; $s += 5) { Invoke-CicloPasso -Estado $estado -Agora $t0.AddSeconds($s) | Out-Null } }
+try {
+    $st = @{ fechadoDesde = $null; avisou = $false; jogo = $false }
+    # Orca aberto, ciclo parado: sobe; depois so verifica saude.
+    Invoke-Voltas $st 0 5
+    if (($script:acoes -join ',') -ne 'start,saude') { throw "Subida: $($script:acoes -join ',')" }
+    # Liga o modo jogo: espera o debounce (20 s) e para uma vez, com o Orca aberto.
+    $Forcar = $false; Invoke-ModoJogo; $script:acoes = @()
+    $m = Get-Content -LiteralPath (Join-Path $EstadoDir 'modo-jogo.json') -Raw | ConvertFrom-Json
+    if (-not $m.ativo -or $m.forcar -or -not $m.desde) { throw 'Marca do modo jogo' }
+    Invoke-Voltas $st 10 25
+    if ($script:acoes.Count -ne 0) { throw "Modo jogo respeita o debounce: $($script:acoes -join ',')" }
+    Invoke-Voltas $st 30 60
+    if (($script:acoes -join ',') -ne 'stop') { throw "Modo jogo deveria parar uma vez: $($script:acoes -join ',')" }
+    # Sai do modo jogo com o Orca aberto: sobe de novo.
+    Invoke-SairModoJogo; $script:acoes = @()
+    if (Test-Path (Join-Path $EstadoDir 'modo-jogo.json')) { throw 'Marca deveria sumir' }
+    Invoke-Voltas $st 65 65
+    if (($script:acoes -join ',') -ne 'start') { throw "Saida do modo jogo deveria subir: $($script:acoes -join ',')" }
+    # Modo jogo com tarefa do motor: avisa e espera, sem parar.
+    $script:motorRodando = $true; Invoke-ModoJogo; $script:acoes = @()
+    Invoke-Voltas $st 70 200
+    if ($script:acoes.Count -ne 0 -or -not $st.avisou) { throw "Tarefa do motor deveria adiar: $($script:acoes -join ',')" }
+    # -Forcar: para mesmo com a tarefa do motor.
+    $Forcar = $true; Invoke-ModoJogo; $Forcar = $false
+    Invoke-Voltas $st 205 205
+    if (($script:acoes -join ',') -ne 'stop') { throw "-Forcar deveria parar: $($script:acoes -join ',')" }
+    # Modo jogo ja parado: nada sobe nem para.
+    $script:acoes = @(); Invoke-Voltas $st 210 230
+    if ($script:acoes.Count -ne 0) { throw 'Modo jogo parado nao sobe nada' }
+    # Marca de um boot anterior e descartada: a fabrica volta.
+    $script:motorRodando = $false
+    Write-Sem-Bom -Caminho (Join-Path $EstadoDir 'modo-jogo.json') -Texto '{"ativo":true,"desde":"1999-01-01T00:00:00Z","forcar":false}'
+    Invoke-Voltas $st 235 235
+    if (($script:acoes -join ',') -ne 'start' -or (Test-Path (Join-Path $EstadoDir 'modo-jogo.json'))) { throw "Marca antiga deveria ser descartada: $($script:acoes -join ',')" }
+    # Sem modo jogo e Orca fechado: o fluxo antigo segue (debounce e parada).
+    $script:acoes = @(); $script:orca = $false
+    Invoke-Voltas $st 240 270
+    if (($script:acoes -join ',') -ne 'stop') { throw "Orca fechado deveria parar: $($script:acoes -join ',')" }
+} finally { Remove-Item -LiteralPath $EstadoDir -Recurse -ErrorAction SilentlyContinue }
+$script:n += 10
+
+# Atalhos reais numa pasta temporaria (nunca na Area de Trabalho durante o teste).
+$dirAt = Join-Path ([IO.Path]::GetTempPath()) ("ciclo-atalhos-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $dirAt | Out-Null
+try {
+    $feitos = @(Install-Atalhos -Destino $dirAt)
+    if ($feitos.Count -ne 2) { throw "Atalhos criados: $($feitos.Count)" }
+    $sh = New-Object -ComObject WScript.Shell
+    $l = $sh.CreateShortcut((Join-Path $dirAt 'Modo jogo.lnk'))
+    if ($l.TargetPath -notmatch 'powershell\.exe$' -or $l.Arguments -notmatch 'orca_ciclo\.ps1" -ModoJogo' -or $l.Arguments -notmatch 'Hidden') { throw "Atalho Modo jogo: $($l.TargetPath) $($l.Arguments)" }
+    $l = $sh.CreateShortcut((Join-Path $dirAt 'Voltar da fabrica.lnk'))
+    if ($l.Arguments -notmatch '-SairModoJogo') { throw 'Atalho Voltar da fabrica' }
+} finally { Remove-Item -LiteralPath $dirAt -Recurse -ErrorAction SilentlyContinue }
+$script:n += 3
+
 # Dono unico: o monitor de VRAM nao inicia nem para o gateway.
 $mon = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../assets/scripts/hermes-vram.ps1') -Raw
 if ($mon -match 'gateway\s+(ensure|stop|start|run)\b' -or $mon -match 'Ensure-HermesGateway|Stop-HermesGateway') { throw 'Monitor ainda e dono do gateway' }

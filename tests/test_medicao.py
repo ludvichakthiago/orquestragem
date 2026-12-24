@@ -90,6 +90,49 @@ class ExternalTests(unittest.TestCase):
         self.assertTrue({'vram_used_mb', 'ram_used_mb'} <= set(r))
 
 
+class TotalsAndWslTests(unittest.TestCase):
+    def test_external_usage_carries_host_totals(self):
+        r = medicao.external_usage({'vram_used_mb': 5000, 'ram_used_mb': 9000, 'vram_total_mb': 24564,
+                                    'ram_total_mb': 40869}, {'vram_used_mb': 0, 'ram_used_mb': 0})
+        self.assertEqual((r['vram_total_mb'], r['ram_total_mb']), (24564, 40869))
+
+    @staticmethod
+    def runner(procs, meminfo='MemAvailable:    7340032 kB\n'):
+        calls = []
+
+        def run(cmd, timeout):
+            calls.append(cmd)
+            if cmd[0] == 'tasklist':
+                image = cmd[2].split('eq ', 1)[1]
+                if image in procs:
+                    return '"%s","123","Services","0","%s K"\n' % (image, procs[image])
+                return 'INFO: No tasks are running which match the specified criteria.\n'
+            return meminfo
+        return run, calls
+
+    def test_wsl_ollama_reads_vm_and_meminfo(self):
+        import tempfile
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        cfg = os.path.join(folder, '.wslconfig')
+        with open(cfg, 'w', encoding='utf-8') as fh:
+            fh.write('[wsl2]\nmemory=12GB\n')
+        run, calls = self.runner({'vmmemWSL': '12.582.912'})
+        r = medicao.wsl_ollama(run, config=cfg)
+        self.assertEqual(r, {'cap_mb': 12288, 'vm_used_mb': 12288, 'available_mb': 7168})
+        self.assertIn(['wsl', '-d', 'Ubuntu-24.04', '--', 'grep', 'MemAvailable', '/proc/meminfo'], calls)
+
+    def test_windows_ollama_or_no_vm_is_not_wsl(self):
+        run, _ = self.runner({'vmmemWSL': '1.000', 'ollama.exe': '500'})
+        self.assertIsNone(medicao.wsl_ollama(run))
+        run, calls = self.runner({})
+        self.assertIsNone(medicao.wsl_ollama(run))
+        self.assertFalse(any(c[0] == 'wsl' for c in calls))  # never starts the distro
+
+    def test_meminfo_is_best_effort(self):
+        run, _ = self.runner({'vmmemWSL': '2.048'}, meminfo='garbage')
+        self.assertIsNone(medicao.wsl_ollama(run)['available_mb'])
+
+
 class RealTests(unittest.TestCase):
     def test_real_optional(self):
         if not medicao._exe():

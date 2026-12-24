@@ -133,7 +133,8 @@ def validate(kind, data, catalog=None):
             require(type(d[field]) is list, 'expected list')
             seen = set()
             for item in d[field]:
-                obj(item, keys)
+                # criterio 'artifact': paths = arquivos que o commit entregue precisa conter
+                obj(item, keys, ('paths',) if field == 'acceptance_criteria' else ())
                 ident = item[keys[0]]; text(ident)
                 require(ident not in seen, 'duplicate item id'); seen.add(ident)
                 if field == 'dependencies':
@@ -142,7 +143,12 @@ def validate(kind, data, catalog=None):
                     refs.append(('dependency',ident))
                 else:
                     text(item[keys[1]])
-                    if field == 'acceptance_criteria': strings(item['required_evidence_kinds'])
+                    if field == 'acceptance_criteria':
+                        strings(item['required_evidence_kinds'])
+                        if 'paths' in item:
+                            strings(item['paths']); require(bool(item['paths']), 'artifact paths required')
+                        require(('artifact' in item['required_evidence_kinds']) == bool(item.get('paths')),
+                                'artifact criterion needs paths (and only it has paths)')
     elif kind == 'Attempt':
         integer(d['number'],1); integer(d['fencing_token'])
         obj(d['executor'], ('agent','model'))

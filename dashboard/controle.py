@@ -539,6 +539,36 @@ def reconcile(folder, attempt_id=None):
     return {'checked':len(pending),'results':pending}
 
 
+def artifact_criteria(folder,raw,criteria,requirements):
+    """Criterios 'artifact' do task_create: 'paths' validados (so em criterio com o tipo 'artifact', que
+    exige paths) e, quando o pedido nomeia arquivos NOVOS (verbo de criacao + caminho que ainda nao existe
+    no repositorio) sem criterio que os cubra, um criterio 'artifact' derivado. (criterios, derivados)."""
+    out=[]
+    for given,c in zip(raw,criteria):
+        paths=given.get('paths')
+        if 'artifact' in c['required_evidence_kinds'] or paths is not None:
+            if not (isinstance(paths,list) and paths and all(isinstance(p,str) for p in paths)):
+                raise ValueError('Campo inválido: paths (criterio artifact exige a lista de arquivos)')
+            if 'artifact' not in c['required_evidence_kinds']:
+                raise ValueError('Campo inválido: paths so vale em criterio com o tipo artifact')
+            c=dict(c,paths=gate_checks.artifact_paths([dispatcher.safe_relpath(p) for p in paths]))
+        out.append(c)
+    covered={p for c in out for p in c.get('paths') or ()}
+    texts=[r['text'] for r in requirements if isinstance(r.get('text'),str)]+[
+        c['description'] for c in out if isinstance(c.get('description'),str)]
+    new=[p for p in dispatcher.creation_paths(texts,lambda rel:(Path(folder)/rel).exists()) if p not in covered]
+    # caminho ignorado pelo .gitignore nunca entra no commit: derivar o criterio seria pedir o impossivel
+    hidden=dispatcher.ignored_paths(folder,new)
+    new=[p for p in new if p not in hidden]
+    if not new:
+        return out,[]
+    ids={c['id'] for c in out}
+    ident=next(i for i in ['artifact']+['artifact-%d'%n for n in range(2,99)] if i not in ids)
+    auto={'id':ident,'description':'Arquivos novos presentes no commit entregue: '+', '.join(new[:16]),
+          'required_evidence_kinds':['artifact'],'paths':gate_checks.artifact_paths(new[:16])}
+    return out+[auto],[auto]
+
+
 def engine(folder,op,req):
     """Thin, validated bridge to the durable engine. Dispatching to a provider stays with the caller."""
     store=contract_runtime.store(BOOK)
@@ -580,10 +610,20 @@ def engine(folder,op,req):
         usage=resource_policy.usage(store)
         measured=medicao.measure()
         outside=medicao.external_usage(measured,usage) if measured else None
-        decision=capacity.admit_load(outside,usage,req.get('model')) if isinstance(req.get('model'),str) else None
-        if decision is None:
+        model=req.get('model')
+        if not isinstance(model,str) or not model:
             raise ValueError('Campo inválido: model')
-        return dict(decision,measured=bool(measured),overlaps=capacity.overlap_report(usage))
+        local=resource_policy.profile(model)[0]>0
+        # Idle Ollama models (not the gestor, not of an active Attempt) are evicted by Ollama itself
+        # when the new model loads: they count as reclaimable, never as external load. None is unloaded.
+        ps=dispatcher.loaded_details() if local and measured else None
+        back=capacity.reclaimable(ps,usage,protected=(dispatcher.GESTOR_MODEL,),
+                                 released=dispatcher.just_released()) if ps else None
+        # Ollama inside WSL: the VM (vmmemWSL) is not external; the model's RAM is checked inside the VM.
+        wsl=medicao.wsl_ollama() if local and measured else None
+        decision=capacity.admit_load(outside,usage,model,reclaimable=back,wsl=wsl)
+        return dict(decision,measured=bool(measured),overlaps=capacity.overlap_report(usage),
+                    reclaimable=back,wsl=wsl,loaded=[m.get('name') for m in ps or []])
     if op=='rule_regression':
         # The engine runs the owner's test profile; the caller never reports the result.
         return regression.run_regression(store,project_id,req.get('rule_id'),folder,req.get('profile'))
@@ -687,6 +727,8 @@ def engine(folder,op,req):
         criteria=items('acceptance_criteria',('id','description','required_evidence_kinds'))
         if any(not (isinstance(c['required_evidence_kinds'],list) and c['required_evidence_kinds']) for c in criteria):
             raise ValueError('Campo inválido: required_evidence_kinds (exija ao menos um tipo por critério)')
+        criteria,auto_artifact=artifact_criteria(folder,req.get('acceptance_criteria'),criteria,
+                                                 items('requirements',('id','text')))
         budget=req.get('max_attempts',2)
         if type(budget) is not int or not 1<=budget<=5:
             raise ValueError('Campo inválido: max_attempts')
@@ -705,13 +747,21 @@ def engine(folder,op,req):
         with store.transaction() as conn:
             known=store.catalog(conn).get(tid)
             if known:
-                same=all(known['data'].get(k)==value[k] for k in ('kind','requirements','acceptance_criteria','retry_budget')) and roles.role_of(known['data'])==role
+                # replay: o criterio 'artifact' derivado depende do repositorio (o arquivo pode ja existir)
+                plain=[c for c in value['acceptance_criteria'] if c not in auto_artifact]
+                same=(all(known['data'].get(k)==value[k] for k in ('kind','requirements','retry_budget'))
+                      and known['data'].get('acceptance_criteria') in (value['acceptance_criteria'],plain)
+                      and roles.role_of(known['data'])==role)
                 if not same:
                     raise ValueError('request_id ja usado por outra tarefa')
                 return {'task_id':tid,'revision':known['data']['revision'],'role':role,'replay':True}
             store.insert('Task',value,conn=conn)
             store.transition('Task',tid,'ready',expected_revision=1,conn=conn)
-            return {'task_id':tid,'revision':store.get(tid,conn=conn)['revision'],'role':role}
+            out={'task_id':tid,'revision':store.get(tid,conn=conn)['revision'],'role':role}
+            if auto_artifact:
+                out['auto_artifact']=auto_artifact
+            out['artifacts']=dispatcher.task_artifacts(value)
+            return out
     if op in ('gate_snapshot','gate_check','gate_review'):
         owned(req.get('attempt_id'))
         attempt=store.get(req['attempt_id'])
@@ -730,7 +780,26 @@ def engine(folder,op,req):
             base=json.loads(meta.read_text(encoding='utf8'))['base_commit']
             return gate_checks.snapshot_worktree(store,attempt['id'],path,base,
                 author_id=attempt['executor']['agent'])
-        return gate_profiles.run_profile(store,attempt['id'],folder.name,req.get('profile'),path,criteria)
+        extra=dispatcher.require_paths(req)
+        task=store.get(attempt['task_id'])
+        scoped=[c for c in dispatcher.artifact_criteria(task) if not criteria or c['id'] in criteria]
+        wanted=sorted({p for c in scoped for p in c.get('paths') or ()}|set(extra))
+        # --require-path sem criterio 'artifact': a Evidence vai para o criterio de teste da tarefa (os
+        # pedidos no check ou, sem eles, todo criterio com 'test'); o gate conta toda Evidence 'artifact'
+        # reprovada de um criterio (quality_gate), entao o caminho exigido nao some num check sem a flag.
+        owners=[c['id'] for c in scoped] or criteria or [c['id'] for c in task['acceptance_criteria']
+                                                         if 'test' in c['required_evidence_kinds']]
+        if extra and not owners:
+            raise ValueError('--require-path exige um criterio artifact ou de teste na tarefa')
+        result=gate_profiles.run_profile(store,attempt['id'],folder.name,req.get('profile'),path,criteria)
+        if not wanted:
+            return result
+        # criterio 'artifact' / --require-path: os arquivos no commit entregue e o teste novo rodado sozinho
+        art=gate_profiles.run_artifacts(store,attempt['id'],folder.name,req.get('profile'),path,owners,wanted)
+        result=dict(result,artifact={'id':art['id'],'result':art['result'],'paths':wanted,
+            'criterion_ids':art['criterion_ids']})
+        result['overall']='pass' if result['result']=='pass' and art['result']=='pass' else 'fail'
+        return result
     if op=='gate_evaluate':
         return quality_gate.evaluate(store,project_id,req.get('task_id'))
     if op=='gate_apply':
@@ -818,8 +887,13 @@ def control(req):
         store=contract_runtime.store(BOOK)
         result=task_scheduler.plan(store,project_id,max_parallel=1)
         listed=set(result['ready'])|set(result['deferred'])|set(result['waiting'])
-        result['roles']={e['data']['id']:roles.role_of(e['data']) for e in store.catalog().values()
-                         if e['kind']=='Task' and e['data']['id'] in listed}
+        tasks={e['data']['id']:e['data'] for e in store.catalog().values()
+               if e['kind']=='Task' and e['data']['id'] in listed}
+        result['roles']={k:roles.role_of(v) for k,v in tasks.items()}
+        # revisao atual de cada tarefa listada: admit --revision usa este numero, sem adivinhar
+        result['task_revision']={k:v['revision'] for k,v in tasks.items()}
+        # arquivos que cada tarefa precisa entregar (criterios 'artifact'), conferidos pelo check
+        result['artifacts']={k:dispatcher.task_artifacts(v) for k,v in tasks.items() if dispatcher.task_artifacts(v)}
         return result
     if op=='task_admit':
         project_id=str(uuid.uuid5(uuid.NAMESPACE_URL,str(folder.resolve()).casefold()))

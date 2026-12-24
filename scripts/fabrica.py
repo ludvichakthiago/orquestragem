@@ -65,10 +65,19 @@ def build(args):
         criteria = []
         for raw in args.criterion:
             parts = raw.split('|')
+            if len(parts) not in (3, 4) or not all(part.strip() for part in parts):
+                raise SystemExit('--criterion deve ser ID|descricao|tipos[|arquivos] (nenhum campo vazio): ' + raw)
+            item = {'id': parts[0].strip(), 'description': parts[1].strip(),
+                    'required_evidence_kinds': csv_list(parts[2])}
+            if len(parts) == 4:  # tipo artifact: arquivos que o commit entregue precisa conter
+                item['paths'] = csv_list(parts[3])
+            criteria.append(item)
+        for raw in args.artifact or ():
+            parts = raw.split('|')
             if len(parts) != 3 or not all(part.strip() for part in parts):
-                raise SystemExit('--criterion deve ser ID|descricao|tipos (3 campos, nenhum vazio): ' + raw)
+                raise SystemExit('--artifact deve ser ID|descricao|arquivo1,arquivo2 (3 campos): ' + raw)
             criteria.append({'id': parts[0].strip(), 'description': parts[1].strip(),
-                             'required_evidence_kinds': csv_list(parts[2])})
+                             'required_evidence_kinds': ['artifact'], 'paths': csv_list(parts[2])})
         return dict(base, action='task_create', kind=args.kind, role=args.role, requirements=requirements,
                     acceptance_criteria=criteria, max_attempts=args.max_attempts,
                     request_id=args.request or str(uuid.uuid4()))
@@ -101,8 +110,11 @@ def build(args):
     if cmd == 'snapshot':
         return dict(base, action='gate_snapshot', attempt_id=args.attempt)
     if cmd == 'check':
-        return dict(base, action='gate_check', attempt_id=args.attempt, profile=args.profile,
+        body = dict(base, action='gate_check', attempt_id=args.attempt, profile=args.profile,
                     criterion_ids=csv_list(args.criteria))
+        if args.require_path:
+            body['require_paths'] = args.require_path
+        return body
     if cmd == 'review':
         notes = read_text(args.notes_file) if args.notes_file else args.notes
         return dict(base, action='gate_review', agent_id=args.agent, token=read_text(args.token_file).strip(),
@@ -127,6 +139,8 @@ def build(args):
             body['context_files'] = args.context
         if args.model:
             body['model'] = args.model
+        if args.require_path:
+            body['require_paths'] = args.require_path
         if args.token_file:  # executor externo autenticado; obrigatorio em tarefa security
             body['token'] = read_text(args.token_file).strip()
         return body
@@ -155,7 +169,11 @@ def parser():
                    help='papel: gestor, dev, security (so agente nao local), ux ou revisor')
     n.add_argument('--requirement', action='append', required=True, help='texto do requisito (repita)')
     n.add_argument('--criterion', action='append', required=True,
-                   help='ID|descricao|tipos de evidencia separados por virgula, ex.: c1|Testes passam|test')
+                   help='ID|descricao|tipos de evidencia separados por virgula, ex.: c1|Testes passam|test; '
+                        'com o tipo artifact, 4o campo com os arquivos: c2|Teste novo|artifact|tests/test_x.py')
+    n.add_argument('--artifact', action='append', metavar='ID|DESCRICAO|ARQUIVOS',
+                   help='criterio artifact: arquivos que o commit entregue precisa conter; arquivo de teste e '
+                        'rodado sozinho (falha se faltar ou se 0 testes rodarem). Repita.')
     n.add_argument('--max-attempts', type=int, default=2)
     n.add_argument('--request', help='id da requisicao; repetir com o mesmo id nao duplica a tarefa')
     rt = sub.add_parser('route', help='qual modelo/agente executa o papel (somente consulta)')
@@ -186,6 +204,8 @@ def parser():
     k = sub.add_parser('check', help='roda um perfil de teste/build configurado pelo dono')
     k.add_argument('--attempt', required=True); k.add_argument('--profile', required=True)
     k.add_argument('--criteria', default='')
+    k.add_argument('--require-path', action='append', metavar='CAMINHO',
+                   help='arquivo que precisa existir no commit entregue (teste e rodado sozinho); repita')
     r = sub.add_parser('review', help='revisao independente (agente diferente do executor)')
     r.add_argument('--agent', required=True); r.add_argument('--token-file', required=True)
     r.add_argument('--attempt', required=True); r.add_argument('--result', choices=('pass', 'fail'), required=True)
@@ -207,8 +227,11 @@ def parser():
     d.add_argument('--criteria', default='', help='criterios do check (padrao: todos)')
     d.add_argument('--context', action='append', metavar='CAMINHO',
                    help='arquivo do repositorio enviado ao executor local (repita, ate 8)')
-    d.add_argument('--model', help='modelo do executor externo (ex.: claude-opus-5-5)')
+    d.add_argument('--model', help='modelo do executor externo (ex.: claude-opus-5-5) ou, com --mechanical, '
+                   'o coder local da allowlist (qwen2.5-coder:14b padrao, qwen3:30b-a3b)')
     d.add_argument('--token-file', help='token do executor externo registrado (security)')
+    d.add_argument('--require-path', action='append', metavar='CAMINHO',
+                   help='arquivo que o check exige no commit entregue (alem dos criterios artifact); repita')
     gr = sub.add_parser('gpu-release', help='gestor descarrega o PROPRIO modelo (keep_alive=0) e solta a GPU')
     gr.add_argument('--model', required=True, help='somente o modelo do gestor (qwen3.8:27b)')
     h = sub.add_parser('handoff', help='troca o executor se houver sinal de cota ou lease expirada')

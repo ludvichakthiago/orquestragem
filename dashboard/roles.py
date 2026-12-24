@@ -7,6 +7,11 @@ exigir revisao cruzada.
 import re
 import unicodedata
 
+try:
+    from .resource_policy import CODER_DEFAULT
+except ImportError:
+    from resource_policy import CODER_DEFAULT
+
 ROLES = ('gestor', 'dev', 'security', 'ux', 'revisor')
 DEFAULT_ROLE = 'dev'
 
@@ -30,7 +35,8 @@ CLAUDE_AGENT = 'claude'
 # 'forbidden' = familias que nunca podem ser autoras nem revisoras deste papel.
 PROFILES = {
     'gestor': {'local': 'qwen3.8:27b', 'agent': None, 'forbidden': frozenset()},
-    'dev': {'local': 'qwen2.5-coder:14b', 'local_only_if': 'mechanical', 'agent': CLAUDE_AGENT,
+    # coder padrao configurado em resource_policy (allowlist CODER_MODELS; dispatch --model escolhe outro)
+    'dev': {'local': CODER_DEFAULT, 'local_only_if': 'mechanical', 'agent': CLAUDE_AGENT,
             'forbidden': frozenset()},
     'ux': {'local': None, 'agent': CLAUDE_AGENT, 'forbidden': frozenset()},
     'security': {'local': None, 'agent': CLAUDE_AGENT, 'forbidden': LOCAL_FAMILIES},

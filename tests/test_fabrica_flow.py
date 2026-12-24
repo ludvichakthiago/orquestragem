@@ -54,6 +54,9 @@ class FlowTests(unittest.TestCase):
         self.addCleanup(gate_signing.reset_cache)
         self.book = self.state / 'local.sqlite'
         self.enterContext(patch.multiple(panel, ROOT=self.root, STATE=self.state, BOOK=self.book))
+        # hermetic: no WSL probe and no real Ollama behind capacity_check
+        self.enterContext(patch.object(panel.medicao, 'wsl_ollama', return_value=None))
+        self.enterContext(patch.object(panel.dispatcher, 'loaded_details', return_value=None))
         self.store = contract_runtime.store(self.book)
         self.pid = str(uuid.uuid5(uuid.NAMESPACE_URL, str(self.root.resolve()).casefold()))
         # Local author (hermes) needs a registered non-local reviewer family.

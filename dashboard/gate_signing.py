@@ -57,7 +57,7 @@ def reset_cache():
 
 
 # Extensions covered by the signature (absent on old evidence, so old signatures still verify).
-SIGNED_EXTENSIONS = ('fabrica:reviewer_family',)
+SIGNED_EXTENSIONS = ('fabrica:reviewer_family', 'fabrica:artifact_paths')
 
 
 def sign(evidence, key=None, *, domain=DOMAIN):

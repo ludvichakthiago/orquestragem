@@ -1,0 +1,52 @@
+dashboard/regression.py
+<<<<<<< APPEND
+def short_sha(data, length=12):
+    if not isinstance(length, int) or not (1 <= length <= 64):
+        raise ValueError("length must be an integer between 1 and 64")
+    if isinstance(data, str):
+        data = data.encode('utf-8')
+    return hashlib.sha256(data).hexdigest()[:length]
+>>>>>>> APPEND
+
+tests/test_regression_short_sha.py
+<<<<<<< SEARCH
+(SEARCH vazio)
+=======
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
+import regression
+import unittest
+import hashlib
+
+class TestShortSha(unittest.TestCase):
+    def test_bytes_input(self):
+        data = b"hello"
+        expected = hashlib.sha256(data).hexdigest()[:12]
+        self.assertEqual(regression.short_sha(data), expected)
+
+    def test_str_input(self):
+        data = "hello"
+        expected = hashlib.sha256(data.encode('utf-8')).hexdigest()[:12]
+        self.assertEqual(regression.short_sha(data), expected)
+
+    def test_default_length(self):
+        data = b"hello"
+        expected = hashlib.sha256(data).hexdigest()[:12]
+        self.assertEqual(regression.short_sha(data), expected)
+
+    def test_length_0(self):
+        data = b"hello"
+        with self.assertRaises(ValueError):
+            regression.short_sha(data, 0)
+
+    def test_length_65(self):
+        data = b"hello"
+        with self.assertRaises(ValueError):
+            regression.short_sha(data, 65)
+
+    def test_length_not_int(self):
+        data = b"hello"
+        with self.assertRaises(ValueError):
+            regression.short_sha(data, "12")
+>>>>>>> REPLACE

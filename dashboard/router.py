@@ -13,10 +13,10 @@ authorized_providers (providers of the live grants) limits the authorization to 
 provider is the chosen agent's family: an 'openai-api' grant never authorizes claude.
 """
 try:
-    from .resource_policy import MODEL_PROFILES, usable
+    from .resource_policy import MODEL_PROFILES, coder_model, usable
     from . import roles as roles_
 except ImportError:
-    from resource_policy import MODEL_PROFILES, usable
+    from resource_policy import MODEL_PROFILES, coder_model, usable
     import roles as roles_
 
 COMPLEXITY = {'low': 1, 'medium': 2, 'high': 3}
@@ -114,6 +114,11 @@ def _route_role(role, requirements, usage, active, limits, external_authorized, 
     local = profile['local']
     if role == 'dev' and requirements.get('mechanical') is not True:
         local = None
+    if requirements.get('coder_model') is not None:
+        # outro coder local da allowlist (dispatch --model); so dev mecanico roda local, security nunca
+        if role != 'dev' or requirements.get('mechanical') is not True:
+            raise ValueError('coder_model so vale para dev mecanico (role %s)' % role)
+        local = coder_model(requirements['coder_model'])
     if local:
         if _fits(local, usage, active, limits):
             return {'model': local, 'agent': 'hermes', 'family': roles_.family_of(model=local),
