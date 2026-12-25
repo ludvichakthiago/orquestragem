@@ -58,6 +58,16 @@ PROBE_TIMEOUT = 5
 GIT_TIMEOUT = 120
 LOCAL_AGENT = 'ollama'  # identidade do executor local; nunca e o revisor
 LOCAL_TOKENS = 8192
+# num_ctx do coder. Sem ele o Ollama usava o padrao do servidor, que corta o prompt em silencio quando e
+# menor que ele, ou reserva KV cache de sobra quando e maior. Medido nas tarefas reais (regression.py com
+# teste de referencia): 1a tentativa ~10 mil caracteres (~3,4 mil tokens), repeticao reprovada pelo gate
+# com historico ~22 mil (~7,2 mil tokens). O piso 8192 cobre a 1a tentativa e a resposta; prompt maior
+# dobra o num_ctx (16384, 32768) ate o teto, o contexto nativo do qwen2.5-coder:14b.
+CODER_NUM_CTX_ENV = 'ORQUESTRAGEM_CODER_NUM_CTX'  # piso configuravel (inteiro >= 2048)
+CODER_NUM_CTX = 8192
+CODER_NUM_CTX_MAX = 32768
+CODER_OUTPUT_TOKENS = 2048  # folga para a resposta (blocos com um arquivo de teste novo inteiro)
+CHARS_PER_TOKEN = 3  # estimativa conservadora (codigo e portugues sem acento dao 3,5-4 no tokenizador Qwen)
 MAX_CONTEXT_FILES = 8
 MAX_CONTEXT_BYTES = 64 * 1024
 MAX_DIFF_BYTES = 256 * 1024
@@ -1155,10 +1165,13 @@ def local_prompt(task, context, previous=None, reference=None, conventions=(), h
                   'sem numeros de linha e sem cercas de crase.']
         if 'nao existe neste worktree' in error:
             missing = re.search(r'arquivo (\S+) nao existe neste worktree', error)
-            lines += ['Arquivo que nao existe neste worktree: crie-o exatamente assim (<<<<<<< SEARCH seguido '
-                      'IMEDIATAMENTE de =======, sem nada entre eles; nunca escreva texto no lugar do SEARCH):',
-                      new_file_example(missing.group(1) if missing else NEUTRAL_NEW_EXAMPLE),
-                      'Atencao: nunca edite um arquivo que so existia numa tentativa anterior.']
+            example = new_file_example(missing.group(1) if missing else NEUTRAL_NEW_EXAMPLE)
+            shown = example in error  # missing_file_message ja traz o exemplo literal: nao repete
+            lines += ['Arquivo que nao existe neste worktree: crie-o exatamente assim%s (<<<<<<< SEARCH seguido '
+                      'IMEDIATAMENTE de =======, sem nada entre eles; nunca escreva texto no lugar do SEARCH)%s'
+                      % ((', como no exemplo do erro acima', '.') if shown else ('', ':'))]
+            lines += [] if shown else [example]
+            lines += ['Atencao: nunca edite um arquivo que so existia numa tentativa anterior.']
         if 'caminho de exemplo' in error:
             lines += ['O caminho do exemplo do formato NAO e um arquivo: escreva antes de cada bloco o caminho '
                       'real do arquivo que o bloco altera ou cria.']
@@ -1230,12 +1243,72 @@ def repeated_lines(history):
             + ['Repetir a mesma resposta sera reprovado de novo: mude a abordagem e corrija a causa acima.'])
 
 
-def run_local(model, prompt, *, unload=False, temperature=0, system=None):
+def coder_num_ctx(*texts):
+    """num_ctx da chamada: o piso (ORQUESTRAGEM_CODER_NUM_CTX ou CODER_NUM_CTX), dobrado enquanto o prompt
+    estimado mais a folga da resposta nao couber, ate CODER_NUM_CTX_MAX. Valor invalido usa o padrao."""
+    raw = os.environ.get(CODER_NUM_CTX_ENV)
+    try:
+        floor = int(raw) if raw else CODER_NUM_CTX
+    except ValueError:
+        floor = CODER_NUM_CTX
+    if floor < 2048:
+        floor = CODER_NUM_CTX
+    need = sum(len(t) for t in texts) // CHARS_PER_TOKEN + CODER_OUTPUT_TOKENS
+    ctx = min(floor, CODER_NUM_CTX_MAX)
+    while ctx < need and ctx < CODER_NUM_CTX_MAX:
+        ctx *= 2
+    return min(ctx, CODER_NUM_CTX_MAX)
+
+
+def planned_num_ctx(store, state, task, files=None, repo=None):
+    """num_ctx previsto ANTES do open, para a reserva e a capacidade contarem o KV cache: o coder_num_ctx
+    do texto da tarefa e dos arquivos de contexto lidos do checkout (estimativa), e nunca menos que o maior
+    num_ctx gravado nas tentativas anteriores da tarefa (uma repeticao so cresce o prompt). O adaptador
+    confere o valor real e cresce a reserva antes do efeito, ou falha fechado se nao couber."""
+    texts = [SYSTEM_PROMPT] + [r['text'] for r in task['requirements']] + [
+        c['description'] for c in task['acceptance_criteria']]
+    if repo is not None and isinstance(files, list) and len(files) <= MAX_CONTEXT_FILES:
+        for raw in files:
+            try:
+                path = _inside(Path(repo), safe_relpath(raw))
+                if path.is_file() and not path.is_symlink() and path.stat().st_size <= MAX_CONTEXT_BYTES:
+                    texts.append(path.read_text(encoding='utf-8', errors='replace'))
+            except (OSError, ValueError, TypeError, ContractError, PathRefused):
+                continue  # o adaptador recusa o arquivo invalido; aqui so estima
+    recorded = [dispatch_record(state, a['id']).get('num_ctx') for a in _attempts(store, task['id'])]
+    return max([coder_num_ctx(*texts)] + [n for n in recorded if type(n) is int and n <= CODER_NUM_CTX_MAX])
+
+
+def reserve_context(engine, store, attempt, model, num_ctx, reserved, resident):
+    """O prompt real pediu num_ctx acima do reservado: antes de qualquer efeito, reavalia a capacidade
+    medida (modelo ainda nao carregado; sem contar a propria reserva) e cresce a reserva. Nao cabe =>
+    DispatchFailure retryable com o num_ctx na evidencia; o proximo dispatch preve esse num_ctx e espera
+    sem gastar tentativa."""
+    if resource_policy.profile(model, num_ctx)[0] <= resource_policy.profile(model, reserved)[0]:
+        return  # o KV cache do num_ctx real ja esta na reserva (inclui todo num_ctx ate o piso)
+    evidence = {'model': model, 'num_ctx': num_ctx, 'reserved_num_ctx': reserved}
+    if not resident:
+        capacity = engine('capacity_check', {'model': model, 'num_ctx': num_ctx, 'attempt_id': attempt['id']})
+        if not capacity.get('admit'):
+            raise DispatchFailure('context_over_capacity', 'num_ctx %d nao cabe na capacidade medida: %s'
+                                  % (num_ctx, capacity.get('reason')), evidence=dict(evidence, capacity={
+                                      k: capacity.get(k) for k in ('reason', 'free_vram_mb', 'need_vram_mb')}))
+    try:
+        resource_policy.grow(store, attempt['id'], num_ctx)
+    except ContractError as exc:
+        raise DispatchFailure('context_over_capacity', 'num_ctx %d nao cabe na reserva: %s'
+                              % (num_ctx, _mask(str(exc))[:300]), evidence=evidence) from None
+
+
+def run_local(model, prompt, *, unload=False, temperature=0, system=None, num_ctx=None):
     """Chamada sincrona ao Ollama local com timeout; devolve o texto da resposta.
-    unload=True (o motor carregou o modelo) pede keep_alive=0: o coder sai da VRAM ao terminar."""
+    unload=True (o motor carregou o modelo) pede keep_alive=0: o coder sai da VRAM ao terminar.
+    num_ctx: None calcula pelo tamanho do prompt (coder_num_ctx)."""
     extra = {'keep_alive': 0} if unload else {}
-    reply = _ollama('POST', 'chat', dict(model=model, stream=False, options={'temperature': temperature}, **extra,
-                                         messages=[{'role': 'system', 'content': system or SYSTEM_PROMPT},
+    system = system or SYSTEM_PROMPT
+    options = {'temperature': temperature, 'num_ctx': num_ctx or coder_num_ctx(system, prompt)}
+    reply = _ollama('POST', 'chat', dict(model=model, stream=False, options=options, **extra,
+                                         messages=[{'role': 'system', 'content': system},
                                                    {'role': 'user', 'content': prompt}]),
                     timeout=LOCAL_TIMEOUT)
     content = (reply.get('message') or {}).get('content')
@@ -1651,6 +1724,8 @@ def local_adapter(ctx):
     prompt = local_prompt(ctx['task'], ctx['context'], previous, reference, ctx.get('conventions') or (),
                           history=history, artifacts=artifacts)
     temperature = 0 if attempt['number'] <= 1 else RETRY_TEMPERATURE
+    num_ctx = coder_num_ctx(system, prompt)
+    reserve_context(engine, store, attempt, model, num_ctx, ctx.get('num_ctx') or CODER_NUM_CTX, ctx['resident'])
     confirmed = engine('attempt_confirm', {'attempt_id': attempt['id'], 'expected_revision': attempt['revision'],
                                            'provider_refs': {'executor': 'ollama', 'ollama_model': model}})
     leased = attempt_leases.claim(store, attempt['id'], ttl=min(3600, int(LOCAL_TIMEOUT) + 300))
@@ -1658,13 +1733,15 @@ def local_adapter(ctx):
     attempt_dispatch.begin_effect(store, attempt['id'], token, effect, EFFECT_LOCAL,
                                   {'model': model, 'prompt_sha256': _sha(prompt)})
     try:
-        output = run_local(model, prompt, unload=loaded_by_us, temperature=temperature, system=system)
+        output = run_local(model, prompt, unload=loaded_by_us, temperature=temperature, system=system,
+                           num_ctx=num_ctx)
     except DispatchFailure as exc:
-        exc.evidence.update(model=model, prompt_sha256=_sha(prompt))
+        exc.evidence.update(model=model, prompt_sha256=_sha(prompt), num_ctx=num_ctx)
         raise
     except Exception as exc:  # qualquer falha da chamada: efeito failed, reserva liberada, escala
         raise DispatchFailure('local_call_error', 'chamada local falhou: %s' % exc.__class__.__name__,
-                              escalate=True, evidence={'model': model, 'prompt_sha256': _sha(prompt)}) from None
+                              escalate=True, evidence={'model': model, 'prompt_sha256': _sha(prompt),
+                                                       'num_ctx': num_ctx}) from None
     finally:
         if loaded_by_us:  # so descarrega o que o proprio motor carregou
             try:
@@ -1678,7 +1755,8 @@ def local_adapter(ctx):
     tolerated, blocks, edits = [], [], []
     evidence = {'model': model, 'prompt_sha256': _sha(prompt), 'system_sha256': _sha(system),
                 'example_path': example, 'output_sha256': _sha(output),
-                'output_excerpt': _mask(output)[:4000], 'temperature': temperature,
+                'output_excerpt': _mask(output)[:4000], 'temperature': temperature, 'num_ctx': num_ctx,
+                'prompt_chars': len(system) + len(prompt),
                 'previous_attempt': (previous or {}).get('attempt_id'),
                 'previous_attempts': [h.get('attempt_id') for h in history],
                 'reference_test': reference[0] if reference else None, 'artifacts': list(artifacts),
@@ -2399,13 +2477,14 @@ def _executor(route, req):
     return {'agent': LOCAL_AGENT, 'model': route['model']}, 'local'
 
 
-def _hold(store, attempt, executor):
+def _hold(store, attempt, executor, num_ctx=None):
     """Reserva de recursos e bastao da GPU logo depois do open. As duas coisas ja foram conferidas
-    antes do open (preflight e bastao livre); falhar aqui e corrida, tratada como falha fechada."""
+    antes do open (preflight e bastao livre); falhar aqui e corrida, tratada como falha fechada.
+    num_ctx: o previsto (planned_num_ctx); acima do piso a reserva inclui o KV cache extra."""
     try:
         resource_policy.reserve(store, attempt['project_id'], attempt['id'],
                                 attempt['project_id'] + ':dispatch:' + attempt['id'],
-                                model=executor['model'], tokens=LOCAL_TOKENS)
+                                model=executor['model'], tokens=LOCAL_TOKENS, num_ctx=num_ctx)
         resource_policy.gpu_acquire(store, attempt['id'], executor['model'])
     except ContractError as exc:
         raise DispatchFailure('resource_race', 'reserva ou bastao perdido entre o preflight e o open: %s'
@@ -2497,7 +2576,7 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
                 'attempt_spent': False, 'conflicts': base['paths'], 'dependencies': base['dependencies'],
                 'reason': 'entregas das dependencias conflitam sobre o HEAD do dono (%s); decisao do dono'
                           % ', '.join(base['paths'])[:200]}
-    resident, gestor_release = True, None
+    resident, gestor_release, num_ctx = True, None, None
     if kind == 'local':
         files = req.get('context_files') or []
         if repo is not None and isinstance(files, list) and all(type(f) is str for f in files):
@@ -2521,17 +2600,20 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
             if entry and entry['kind'] == 'Attempt' and entry['data']['state'] in ('prepared', 'dispatched', 'running'):
                 return {'decision': 'wait', 'task_id': task_id, 'gpu_owner': owner, 'attempt_spent': False,
                         'reason': 'bastao da GPU ocupado por outro Attempt'}
+        # num_ctx previsto: a reserva e a capacidade contam o KV cache do contexto maior (16k/32k)
+        num_ctx = planned_num_ctx(store, state, task, req.get('context_files'), repo)
         try:  # o mesmo teste do reserve, sem gravar: 'wait' antes do open nao gasta tentativa
-            resource_policy.preflight(store, executor['model'], LOCAL_TOKENS)
+            resource_policy.preflight(store, executor['model'], LOCAL_TOKENS, num_ctx=num_ctx)
         except ContractError as exc:
-            return {'decision': 'wait', 'task_id': task_id, 'attempt_spent': False, 'reason': _mask(str(exc))[:300]}
+            return {'decision': 'wait', 'task_id': task_id, 'attempt_spent': False, 'num_ctx': num_ctx,
+                    'reason': _mask(str(exc))[:300]}
         if not resident:  # carregar exige folga medida; nunca descarrega modelo de outro processo
             if GESTOR_MODEL in loaded and executor['model'] != GESTOR_MODEL:
                 # o gestor solta a GPU no mesmo comando: keep_alive=0 SO no modelo do gestor
                 gestor_release = gpu_release(GESTOR_MODEL)
-            capacity = engine('capacity_check', {'model': executor['model']})
+            capacity = engine('capacity_check', {'model': executor['model'], 'num_ctx': num_ctx})
             if not capacity.get('admit'):
-                return {'decision': 'wait', 'task_id': task_id, 'capacity': capacity,
+                return {'decision': 'wait', 'task_id': task_id, 'capacity': capacity, 'num_ctx': num_ctx,
                         'gestor_release': gestor_release,
                         'reason': 'capacidade insuficiente para carregar %s: %s'
                         % (executor['model'], capacity.get('reason'))}
@@ -2563,7 +2645,7 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
         out['gestor_release'] = gestor_release
     try:
         if kind == 'local':
-            _hold(store, attempt, executor)
+            _hold(store, attempt, executor, num_ctx)
         made = engine('worktree_create', {'task_id': task_id, 'number': attempt['number']})
         worktree = Path(made['path']).resolve()
         expected = (Path(state) / 'orquestragem' / 'worktrees' / task_id / ('a%d' % attempt['number'])).resolve()
@@ -2578,7 +2660,7 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
         history = previous_attempts(store, state, task_id, attempt['id'], worktree)
         ctx = dict(engine=engine, store=store, state=state, task=task, attempt=store.get(attempt['id']),
                    worktree=worktree, branch=made['branch'], context=context, context_names=[c[0] for c in context],
-                   profile=profile, resident=resident, criteria=criteria if criteria is not None
+                   profile=profile, resident=resident, num_ctx=num_ctx, criteria=criteria if criteria is not None
                    else [c['id'] for c in task['acceptance_criteria']],
                    previous=history[0] if history else None, history=history,
                    artifacts=task_artifacts(task), creatable=named_paths(task_texts(task)),

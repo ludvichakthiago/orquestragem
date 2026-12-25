@@ -1006,6 +1006,7 @@ class LiveExecutorRegressionTests(DispatchBase):
         self.assertEqual(self.store.get(task)['retry_budget']['used_attempts'], 2)
         one, two = self.ollama.chats
         self.assertEqual((one['options']['temperature'], two['options']['temperature']), (0, 0.2))
+        self.assertEqual((one['options']['num_ctx'], two['options']['num_ctx']), (8192, 8192))  # prompt pequeno
         self.assertNotIn('RECUSADA', one['messages'][1]['content'])
         retry = two['messages'][1]['content']
         self.assertIn('tentativa 1 desta tarefa foi RECUSADA', retry)
@@ -1014,6 +1015,21 @@ class LiveExecutorRegressionTests(DispatchBase):
         self.assertIn('linhas 1-1', retry)  # range index outside the content
         self.assertNotIn('1| x = 1', retry)
         self.assertEqual(dispatcher.repairs(self.store), {})
+
+    def test_coder_num_ctx_floor_growth_cap_and_env(self):
+        per = dispatcher.CHARS_PER_TOKEN
+        room = (8192 - dispatcher.CODER_OUTPUT_TOKENS) * per
+        self.assertEqual(dispatcher.coder_num_ctx('a' * 100), 8192)
+        self.assertEqual(dispatcher.coder_num_ctx('a' * (room - 1)), 8192)
+        self.assertEqual(dispatcher.coder_num_ctx('a' * room, 'b' * per), 16384)  # sistema + prompt somados
+        self.assertEqual(dispatcher.coder_num_ctx('a' * 22000), 16384)  # repeticao do gate medida (~22 mil)
+        self.assertEqual(dispatcher.coder_num_ctx('a' * 10 ** 6), dispatcher.CODER_NUM_CTX_MAX)
+        for raw, want in (('4096', 4096), ('16384', 16384), ('65536', 32768), ('abc', 8192), ('100', 8192),
+                          ('', 8192)):
+            with self.subTest(raw=raw), patch.dict(os.environ, {dispatcher.CODER_NUM_CTX_ENV: raw}):
+                self.assertEqual(dispatcher.coder_num_ctx('a' * 100), want)
+        with patch.dict(os.environ, {dispatcher.CODER_NUM_CTX_ENV: '4096'}):
+            self.assertEqual(dispatcher.coder_num_ctx('a' * 22000), 16384)  # o piso nunca corta o prompt
 
     def test_2_wait_and_ok_also_return_task_revision(self):
         task = self.admitted()
@@ -1721,6 +1737,109 @@ class CoderComparativeRoundTests(DispatchBase):
         self.assertIn('Nunca sugira ao dono editar arquivos fora do motor', skill)
         self.assertIn('despachar ao claude', skill)
         self.assertIn('--artifact', skill)
+
+
+class CoderNumCtxVramTests(DispatchBase):
+    """A reserva e a capacidade do coder contam o KV cache do num_ctx escolhido (16k/32k)."""
+    LINE = ('# ' + 'x' * 76 + '\n').encode()
+
+    def commit(self, name, data):
+        (self.root / name).write_bytes(data)
+        git(self.root, 'add', name)
+        git(self.root, 'commit', '-qm', 'add ' + name)
+
+    def reserved(self):
+        seen, real = [], resource_policy.reserve
+
+        def spy(*args, **kwargs):
+            out = real(*args, **kwargs)
+            seen.append((kwargs.get('num_ctx'), out['vram_mb']))
+            return out
+        self.enterContext(patch.object(dispatcher.resource_policy, 'reserve', side_effect=spy))
+        return seen
+
+    def test_small_prompt_reserves_the_fixed_profile(self):
+        seen = self.reserved()
+        out = self.call('dispatch', task_id=self.admitted(), mechanical=True)
+        self.assertEqual(out['decision'], 'reported', out)
+        self.assertEqual(seen, [(8192, 10500)])  # identico ao perfil fixo de antes
+        self.assertEqual(self.ollama.chats[0]['options']['num_ctx'], 8192)
+
+    def test_big_context_reserves_kv_cache_and_asks_capacity_with_num_ctx(self):
+        self.commit('big.py', self.LINE * 320)  # ~25 mil caracteres => 16384
+        self.ollama.loaded = []  # nao residente: a capacidade medida tambem e consultada
+        asked, real = [], panel.capacity.admit_load
+
+        def admit(*args, **kwargs):
+            asked.append(kwargs.get('num_ctx'))
+            return real(*args, **kwargs)
+        seen = self.reserved()
+        measure = {'vram_used_mb': 0, 'ram_used_mb': 4000, 'source': 'test', 'measured_at': time.time()}
+        with patch.object(panel.medicao, 'measure', return_value=measure), \
+                patch.object(panel.capacity, 'admit_load', side_effect=admit):
+            out = self.call('dispatch', task_id=self.admitted(), mechanical=True, context_files=['big.py'])
+        self.assertEqual(out['decision'], 'reported', out)
+        self.assertEqual(seen, [(16384, 12036)])
+        self.assertEqual(asked, [16384])  # o real coube no previsto: nenhuma reavaliacao
+        self.assertEqual(self.ollama.chats[0]['options']['num_ctx'], 16384)
+
+    def test_measured_capacity_refuses_the_bigger_context(self):
+        self.commit('big.py', self.LINE * 320)
+        self.ollama.loaded = []
+        # gestor e jogo fora da fabrica deixam 11000 MB: o coder em 8192 (10500) caberia, em 16384 (12036) nao
+        measure = {'vram_used_mb': 24576 - 2048 - 1024 - 11000, 'ram_used_mb': 4000, 'source': 'test',
+                   'measured_at': time.time()}
+        with patch.object(panel.medicao, 'measure', return_value=measure):
+            self.assertTrue(self.call('capacity_check', model=CODER)['admit'])
+            out = self.call('dispatch', task_id=(task := self.admitted()), mechanical=True, context_files=['big.py'])
+        self.assertEqual((out['decision'], out['attempt_spent'], out['num_ctx']), ('wait', False, 16384), out)
+        self.assertEqual((out['capacity']['reason'], out['capacity']['need_vram_mb']), ('insufficient_vram', 12036))
+        self.assertEqual(dispatcher._attempts(self.store, task), [])
+        self.assertEqual(self.ollama.chats, [])
+
+    def test_big_context_that_does_not_fit_the_reservations_waits_without_spending(self):
+        self.commit('big.py', self.LINE * 700)  # ~55 mil caracteres => 32768
+        resource_policy.reserve(self.store, self.pid, 'outro', 'outro-req', model='gemma4:12b', tokens=10)
+        out = self.call('dispatch', task_id=(task := self.admitted()), mechanical=True, context_files=['big.py'])
+        self.assertEqual((out['decision'], out['attempt_spent'], out['num_ctx']), ('wait', False, 32768), out)
+        self.assertIn('VRAM', out['reason'])  # 9500 + 15108 > 22528; em 8192 caberia
+        self.assertEqual(dispatcher._attempts(self.store, task), [])
+        self.assertEqual(self.ollama.chats, [])
+
+    def test_real_prompt_above_the_plan_fails_closed_before_the_call(self):
+        self.commit('big.py', self.LINE * 700)
+        resource_policy.reserve(self.store, self.pid, 'outro', 'outro-req', model='gemma4:12b', tokens=10)
+        task = self.admitted()
+        with patch.object(dispatcher, 'planned_num_ctx', return_value=8192):  # previsao curta demais
+            out = self.call('dispatch', task_id=task, mechanical=True, context_files=['big.py'])
+        self.assertEqual((out['decision'], out['code']), ('repair', 'context_over_capacity'), out)
+        self.assertEqual(self.ollama.chats, [])  # nenhuma chamada ao modelo sem VRAM para o contexto
+        self.assertEqual(dispatcher.dispatch_record(self.state, out['attempt_id'])['num_ctx'], 32768)
+        self.assertEqual([r['attempt_id'] for r in resource_policy.usage(self.store)['active']], ['outro'])
+        again = self.call('dispatch', task_id=task, mechanical=True, context_files=['big.py'])
+        self.assertEqual((again['decision'], again['attempt_spent'], again['num_ctx']), ('wait', False, 32768))
+        self.assertEqual(self.store.get(task)['retry_budget']['used_attempts'], 1)
+        resource_policy.release(self.store, 'outro')  # com a GPU livre o mesmo prompt cabe
+        seen = self.reserved()
+        done = self.call('dispatch', task_id=task, mechanical=True, context_files=['big.py'])
+        self.assertEqual(done['decision'], 'reported', done)
+        self.assertEqual(seen, [(32768, 15108)])
+        self.assertEqual(self.ollama.chats[0]['options']['num_ctx'], 32768)
+
+    def test_real_prompt_above_the_plan_grows_the_reservation_when_it_fits(self):
+        self.commit('big.py', self.LINE * 320)
+        grown, real = [], resource_policy.grow
+
+        def spy(store, attempt_id, num_ctx, **kw):
+            out = real(store, attempt_id, num_ctx, **kw)
+            grown.append((num_ctx, out['vram_mb']))
+            return out
+        with patch.object(dispatcher, 'planned_num_ctx', return_value=8192), \
+                patch.object(dispatcher.resource_policy, 'grow', side_effect=spy):
+            out = self.call('dispatch', task_id=self.admitted(), mechanical=True, context_files=['big.py'])
+        self.assertEqual(out['decision'], 'reported', out)
+        self.assertEqual(grown, [(16384, 12036)])
+        self.assertEqual(self.ollama.chats[0]['options']['num_ctx'], 16384)
 
 
 if __name__ == '__main__':

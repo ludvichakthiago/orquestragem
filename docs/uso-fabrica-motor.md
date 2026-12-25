@@ -125,3 +125,13 @@ def nova():
 - As travas de caminho (`..`, `.git`, ignorados, links, binarios, CRLF) valem igual para SEARCH/REPLACE e APPEND.
 - O chamador escolhe so o nome do perfil de teste, nunca o comando.
 - Tokens ficam em arquivo; nao os coloque em chat nem em argumentos.
+
+## Detalhes do dispatch (saidos da skill do gestor na 1.14.0)
+
+- `--context CAMINHO` (ate 8): o motor envia os arquivos ao coder sem numero de linha, com um indice de faixas a parte.
+- `gestor_release`: com `--mechanical`, depois do preflight e antes de carregar o coder, o motor solta so o modelo do gestor (`qwen3.8:27b`, `keep_alive=0`), espera ele sair de `/api/ps` (ate ~30 s) e, se ainda listado, conta a VRAM dele como recuperavel. O JSON traz `gestor_release` com `settled`. Modelos ociosos que o Ollama despeja contam como folga recuperavel.
+- Reparo (`bad_edit`/`bad_diff`): o motor readmite com a admissao validada, sem o gestor informar revisao. A nova tentativa recebe o feedback de TODAS as anteriores (erros de edicao, notas do gate e fins de check, da mais nova para a mais antiga) e um aviso quando uma resposta repetiu outra ja reprovada.
+- `refused` com `crlf_unsupported`: arquivo com CRLF nao vai para o coder local; despache sem `--mechanical`. Nenhuma tentativa e gasta.
+- `auto_artifact`: se o pedido nomeia um arquivo novo e o `create` nao trouxe `--artifact`, o motor deriva o criterio `artifact` e o marca no JSON.
+- `reported`: o executor local ja commitou, reportou, registrou o entregavel e rodou o check. `evidence` traz modelo, trecho mascarado da resposta e blocos aplicados/ignorados/tolerados, tambem no sucesso.
+- Perfil `unittest` roda pelo runner do dono: a contagem de testes vem do resultado do unittest, nunca do texto da saida. O teste roda no mesmo processo do runner e, em tese, ainda pode forjar o resultado; por isso a skill traz a lista de padroes que o revisor procura antes de `review --result pass`.

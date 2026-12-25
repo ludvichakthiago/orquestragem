@@ -482,6 +482,14 @@ class EngineRoundTests(td.DispatchBase):
                                                 'message': dispatcher.missing_file_message('tests/test_x.py')})
         self.assertNotIn('SEARCH vazio', retry)
         self.assertIn('crie-o exatamente assim', retry)
+        # o exemplo literal aparece uma vez (no erro), nao repetido logo abaixo
+        example = dispatcher.new_file_example('tests/test_x.py')
+        self.assertEqual(retry.count(example), 1)
+        # erro sem o exemplo (mensagem antiga): o prompt ainda mostra o exemplo literal
+        bare = dispatcher.local_prompt(t, [], {'number': 1, 'code': 'bad_edit',
+                                               'message': 'arquivo tests/test_x.py nao existe neste worktree'})
+        self.assertEqual(bare.count(example), 1)
+        self.assertIn('crie-o exatamente assim', bare)
 
     # 8) skill: exemplo de create com --artifact e guia do revisor
     def test_skill_has_a_full_create_with_artifact_and_reviewer_greps(self):

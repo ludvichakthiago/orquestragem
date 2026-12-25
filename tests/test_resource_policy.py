@@ -130,6 +130,51 @@ class ResourcePolicyTests(unittest.TestCase):
         self.assertEqual(u['vram_used_mb'], 7800)
         self.assertEqual(u['active'][0]['tokens_used'], 50)
 
+    def test_coder_profile_grows_with_num_ctx(self):
+        coder = 'qwen2.5-coder:14b'
+        for ctx, want in ((None, 10500), (4096, 10500), (8192, 10500), (16384, 10500 + 1536),
+                          (32768, 10500 + 4608), (10000, 10500 + 339)):
+            with self.subTest(ctx=ctx):
+                self.assertEqual(rp.profile(coder, ctx), (want, 3000, False))
+        self.assertEqual(rp.profile('qwen3:30b-a3b', 32768)[0], 18500 + 2304)
+        self.assertEqual(rp.profile('qwen3.5:9b', 32768), rp.profile('qwen3.5:9b'))  # sem tabela: fixo
+        self.assertEqual(rp.profile('gpt-remote', 32768), rp.EXTERNAL_PROFILE)
+
+    def test_reserve_with_num_ctx_counts_kv_cache(self):
+        a, req = uid(), uid()
+        base = rp.reserve(self.store, self.project, a, req, model='qwen2.5-coder:14b', tokens=10)
+        again = rp.reserve(self.store, self.project, a, req, model='qwen2.5-coder:14b', tokens=10, num_ctx=8192)
+        self.assertEqual((base['vram_mb'], again['replay']), (10500, True))  # 8192: mesmo request de antes
+        with self.assertRaisesRegex(ContractError, 'different arguments'):
+            rp.reserve(self.store, self.project, a, req, model='qwen2.5-coder:14b', tokens=10, num_ctx=16384)
+        rp.release(self.store, a)
+        self.res('gemma4:12b')  # 9500 ativos: o coder em 8192/16384 cabe, em 32768 nao
+        rp.preflight(self.store, 'qwen2.5-coder:14b', 10, num_ctx=16384)
+        with self.assertRaisesRegex(ContractError, 'VRAM'):
+            rp.preflight(self.store, 'qwen2.5-coder:14b', 10, num_ctx=32768)
+        with self.assertRaisesRegex(ContractError, 'VRAM'):
+            rp.reserve(self.store, self.project, uid(), uid(), model='qwen2.5-coder:14b', tokens=10, num_ctx=32768)
+        big = rp.reserve(self.store, self.project, uid(), uid(), model='qwen2.5-coder:14b', tokens=10, num_ctx=16384)
+        self.assertEqual(big['vram_mb'], 12036)
+        self.assertEqual(rp.usage(self.store)['vram_used_mb'], 9500 + 12036)
+        for bad in (0, -1, 1.5, '8192', True):
+            with self.subTest(bad=bad), self.assertRaises(ContractError):
+                rp.preflight(self.store, 'qwen2.5-coder:14b', 10, num_ctx=bad)
+
+    def test_grow_reservation_to_num_ctx(self):
+        a = uid()
+        self.res('qwen2.5-coder:14b', attempt=a)
+        self.assertEqual(rp.grow(self.store, a, 8192)['vram_mb'], 10500)  # piso: nada muda
+        self.assertEqual(rp.grow(self.store, a, 16384)['vram_mb'], 12036)
+        self.assertEqual(rp.grow(self.store, a, 8192)['vram_mb'], 12036)  # nunca diminui
+        self.res('gemma4:12b')
+        with self.assertRaisesRegex(ContractError, 'VRAM limit exceeded for num_ctx 32768'):
+            rp.grow(self.store, a, 32768)  # 9500 + 15108 > 22528
+        self.assertEqual(rp.usage(self.store)['vram_used_mb'], 12036 + 9500)  # nada gravado
+        self.assertEqual([r['vram_mb'] for r in rp.usage(self.store, exclude_attempt=a)['active']], [9500])
+        with self.assertRaisesRegex(ContractError, 'no active reservation'):
+            rp.grow(self.store, uid(), 16384)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -71,7 +71,8 @@ def host_limits(measured, limits=None):
 
 
 def admit_load(measured, reservations_usage, model, *, limits=None, margin_mb=1024,
-               reclaimable=None, wsl=None):
+               reclaimable=None, wsl=None, num_ctx=None):
+    """num_ctx: contexto da chamada; o KV cache acima do perfil base entra na VRAM pedida."""
     _num(margin_mb, 'margin_mb')
     if not isinstance(model, str) or not model:
         raise ValueError('model must be a non-empty string')
@@ -97,7 +98,9 @@ def admit_load(measured, reservations_usage, model, *, limits=None, margin_mb=10
         ext_ram = max(ext_ram - (vm['vm_used_mb'] or 0), 0)
     free_vram = min(host_vram - ext_vram - res_vram - margin_mb + back_vram, cap_vram - res_vram)
     free_ram = min(host_ram - ext_ram - res_ram - margin_mb + (0 if vm else back_ram), cap_ram - res_ram)
-    need_vram, need_ram, heavy = rp.profile(model)
+    if num_ctx is not None and (type(num_ctx) is not int or num_ctx <= 0):
+        raise ValueError('num_ctx must be a positive integer')
+    need_vram, need_ram, heavy = rp.profile(model, num_ctx)
     extra = {}
     if vm is not None:
         if vm['available_mb'] is not None:

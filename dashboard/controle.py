@@ -747,7 +747,14 @@ def engine(folder,op,req):
         return folder_wt/('a%d'%attempt['number']),folder_wt/('a%d.json'%attempt['number'])
     if op=='capacity_check':
         # The engine measures; neither the measurement nor the limits ever come from the caller.
-        usage=resource_policy.usage(store)
+        # num_ctx (opcional): o KV cache acima do perfil base entra na conta. attempt_id (opcional): reavalia
+        # a carga desse Attempt sem contar a reserva que ele mesmo ja tem (o dispatcher, antes de crescer).
+        num_ctx,own=req.get('num_ctx'),req.get('attempt_id')
+        if num_ctx is not None and (type(num_ctx) is not int or num_ctx<=0):
+            raise ValueError('Campo inválido: num_ctx')
+        if own is not None and (not isinstance(own,str) or not own):
+            raise ValueError('Campo inválido: attempt_id')
+        usage=resource_policy.usage(store,exclude_attempt=own)
         measured=medicao.measure()
         outside=medicao.external_usage(measured,usage) if measured else None
         model=req.get('model')
@@ -761,8 +768,9 @@ def engine(folder,op,req):
                                  released=dispatcher.just_released()) if ps else None
         # Ollama inside WSL: the VM (vmmemWSL) is not external; the model's RAM is checked inside the VM.
         wsl=medicao.wsl_ollama() if local and measured else None
-        decision=capacity.admit_load(outside,usage,model,reclaimable=back,wsl=wsl)
-        return dict(decision,measured=bool(measured),overlaps=capacity.overlap_report(usage),
+        decision=capacity.admit_load(outside,usage,model,reclaimable=back,wsl=wsl,num_ctx=num_ctx)
+        return dict(decision,num_ctx=num_ctx,need_vram_mb=resource_policy.profile(model,num_ctx)[0],
+                    measured=bool(measured),overlaps=capacity.overlap_report(usage),
                     reclaimable=back,wsl=wsl,loaded=[m.get('name') for m in ps or []])
     if op=='rule_regression':
         # The engine runs the owner's test profile; the caller never reports the result.

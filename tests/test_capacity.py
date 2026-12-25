@@ -138,6 +138,19 @@ class MeasuredLimits(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.admit_load(self.LIVE, E, CODER, wsl='12GB')
 
+    def test_num_ctx_adds_kv_cache_to_the_coder(self):
+        # 3090 com o gestor 27b carregado fora da fabrica: 8192 cabe, 16384 e 32768 nao
+        busy = dict(self.LIVE, vram_used_mb=24564 - 2048 - 1024 - 11000)  # sobram exatamente 11000 MB
+        base = c.admit_load(busy, E, CODER)
+        self.assertTrue(base['admit'], base)  # 11000 >= 10500
+        self.assertEqual(c.admit_load(busy, E, CODER, num_ctx=8192), base)  # identico ao de antes
+        self.assertEqual(c.admit_load(busy, E, CODER, num_ctx=16384)['reason'], 'insufficient_vram')  # 12036
+        self.assertEqual(c.admit_load(busy, E, CODER, num_ctx=32768)['reason'], 'insufficient_vram')  # 15108
+        self.assertTrue(c.admit_load(self.LIVE, E, CODER, num_ctx=32768)['admit'])  # GPU livre: cabe
+        for bad in (0, -5, 1.5, '16384', True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                c.admit_load(busy, E, CODER, num_ctx=bad)
+
 
 class Reclaimable(unittest.TestCase):
     NOW = 1_800_000_000.0

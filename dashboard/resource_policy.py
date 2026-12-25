@@ -25,6 +25,12 @@ MODEL_PROFILES = {
     'qwen3:30b-a3b': (18500, 4000, True),
 }
 EXTERNAL_PROFILE = (0, 500, False)
+# O vram_mb de MODEL_PROFILES vale para o num_ctx PROFILE_NUM_CTX (o piso do coder, dispatcher.CODER_NUM_CTX).
+# Um num_ctx maior cresce o KV cache em f16: 2 (K e V) x camadas x cabecas KV x dim da cabeca x 2 bytes por
+# token. qwen2.5-coder:14b: 48 x 8 x 128 => 192 KiB/token, 192 MB a cada 1024 tokens (+1536 em 16384,
+# +4608 em 32768). qwen3:30b-a3b: 48 x 4 x 128 => 96 MB a cada 1024. Modelo fora da tabela: perfil fixo.
+PROFILE_NUM_CTX = 8192
+KV_MB_PER_1K_CTX = {'qwen2.5-coder:14b': 192, 'qwen3:30b-a3b': 96}
 
 # Coder local (dev mecanico): o padrao e a allowlist dos modelos locais instalados que podem ser o
 # executor. `dispatch --mechanical --model X` escolhe outro da lista; qualquer nome fora dela e recusado.
@@ -74,8 +80,24 @@ def usable(limits=None):
     return (lim['vram_mb'] - lim['vram_reserve_mb'], lim['ram_mb'] - lim['ram_reserve_mb'])
 
 
-def profile(model):
-    return MODEL_PROFILES.get(model, EXTERNAL_PROFILE)
+def _check_ctx(num_ctx):
+    if num_ctx is not None and (type(num_ctx) is not int or num_ctx <= 0):
+        raise ContractError('num_ctx must be a positive integer')
+
+
+def profile(model, num_ctx=None):
+    """(vram_mb, ram_mb, heavy) do modelo; com num_ctx acima de PROFILE_NUM_CTX soma o KV cache extra.
+    num_ctx None ou <= PROFILE_NUM_CTX devolve o perfil medido sem mudanca (nunca reserva menos)."""
+    vram, ram, heavy = MODEL_PROFILES.get(model, EXTERNAL_PROFILE)
+    per_1k = KV_MB_PER_1K_CTX.get(model)
+    if per_1k and num_ctx is not None and num_ctx > PROFILE_NUM_CTX:
+        vram += -(-(num_ctx - PROFILE_NUM_CTX) * per_1k // 1024)
+    return vram, ram, heavy
+
+
+def _big_ctx(model, num_ctx):
+    """num_ctx que muda o perfil (entra no request da reserva); None quando o perfil fixo vale."""
+    return num_ctx if profile(model, num_ctx) != profile(model) else None
 
 
 def _ensure(conn):
@@ -102,16 +124,21 @@ def _text(value, label):
         raise ContractError(label + ' must be a non-empty string')
 
 
-def reserve(store, project_id, attempt_id, request_id, *, model, tokens, limits=None, conn=None):
+def reserve(store, project_id, attempt_id, request_id, *, model, tokens, limits=None, conn=None,
+            num_ctx=None):
+    """num_ctx: contexto da chamada local; acima de PROFILE_NUM_CTX reserva tambem o KV cache extra."""
     for value, label in ((project_id, 'project_id'), (attempt_id, 'attempt_id'),
                          (request_id, 'request_id'), (model, 'model')):
         _text(value, label)
     if type(tokens) is not int or tokens <= 0:
         raise ContractError('tokens must be a positive integer')
+    _check_ctx(num_ctx)
     lim = _limits(limits)
-    request = json.dumps({'project_id': project_id, 'attempt_id': attempt_id,
-                          'model': model, 'tokens': tokens}, sort_keys=True)
-    vram, ram, heavy = profile(model)
+    body = {'project_id': project_id, 'attempt_id': attempt_id, 'model': model, 'tokens': tokens}
+    if _big_ctx(model, num_ctx) is not None:  # sem num_ctx grande o request fica igual ao de antes
+        body['num_ctx'] = num_ctx
+    request = json.dumps(body, sort_keys=True)
+    vram, ram, heavy = profile(model, num_ctx)
     with _scope(store, conn) as db:
         _ensure(db)
         prior = db.execute('SELECT request, ' + COLS + ' FROM contract_resources '
@@ -120,7 +147,7 @@ def reserve(store, project_id, attempt_id, request_id, *, model, tokens, limits=
             if prior[0] != request:
                 raise ContractError('request_id already used with different arguments')
             return _receipt(prior[1:], replay=True)
-        _admissible(db, model, tokens, lim, attempt_id)
+        _admissible(db, model, tokens, lim, attempt_id, num_ctx)
         created = _now()
         db.execute('INSERT INTO contract_resources(request_id, project_id, attempt_id, model, '
                    "vram_mb, ram_mb, tokens, tokens_used, status, request, created_at) "
@@ -131,9 +158,9 @@ def reserve(store, project_id, attempt_id, request_id, *, model, tokens, limits=
         return _receipt(row)
 
 
-def _admissible(db, model, tokens, lim, attempt_id=None):
+def _admissible(db, model, tokens, lim, attempt_id=None, num_ctx=None):
     """The checks reserve() enforces, without writing anything."""
-    vram, ram, heavy = profile(model)
+    vram, ram, heavy = profile(model, num_ctx)
     if tokens > lim['tokens_per_task']:
         raise ContractError('tokens exceed per-task limit of %d' % lim['tokens_per_task'])
     active = db.execute("SELECT attempt_id, model, vram_mb, ram_mb FROM contract_resources "
@@ -152,15 +179,41 @@ def _admissible(db, model, tokens, lim, attempt_id=None):
         raise ContractError('RAM limit exceeded: %d MB usable' % max_ram)
 
 
-def preflight(store, model, tokens, *, limits=None, conn=None):
+def preflight(store, model, tokens, *, limits=None, conn=None, num_ctx=None):
     """Would reserve() accept this now? Raises the same ContractError; writes nothing. Lets a caller
     answer 'wait' before opening an Attempt (an opened Attempt always consumes the retry budget)."""
     _text(model, 'model')
     if type(tokens) is not int or tokens <= 0:
         raise ContractError('tokens must be a positive integer')
+    _check_ctx(num_ctx)
     with _scope(store, conn) as db:
         _ensure(db)
-        _admissible(db, model, tokens, _limits(limits))
+        _admissible(db, model, tokens, _limits(limits), num_ctx=num_ctx)
+
+
+def grow(store, attempt_id, num_ctx, *, limits=None, conn=None):
+    """Aumenta a VRAM da reserva ativa do Attempt para o perfil em num_ctx (o prompt real pediu mais
+    contexto que o previsto no reserve). Nunca diminui. Nao cabe ao lado das outras reservas ativas =>
+    ContractError, sem gravar nada. Devolve o recibo atualizado."""
+    _text(attempt_id, 'attempt_id')
+    _check_ctx(num_ctx)
+    with _scope(store, conn) as db:
+        _ensure(db)
+        row = db.execute('SELECT ' + COLS + " FROM contract_resources WHERE attempt_id=? AND status='active'",
+                         (attempt_id,)).fetchone()
+        if not row:
+            raise ContractError('no active reservation for attempt')
+        vram = profile(row[3], num_ctx)[0]
+        if vram > row[4]:
+            others = db.execute("SELECT COALESCE(SUM(vram_mb), 0) FROM contract_resources "
+                                "WHERE status='active' AND request_id<>?", (row[0],)).fetchone()[0]
+            max_vram = usable(limits)[0]
+            if others + vram > max_vram:
+                raise ContractError('VRAM limit exceeded for num_ctx %d: %d MB usable' % (num_ctx, max_vram))
+            db.execute('UPDATE contract_resources SET vram_mb=? WHERE request_id=?', (vram, row[0]))
+            row = db.execute('SELECT ' + COLS + ' FROM contract_resources WHERE request_id=?',
+                             (row[0],)).fetchone()
+        return _receipt(row)
 
 
 def release(store, attempt_id, *, conn=None):
@@ -172,13 +225,14 @@ def release(store, attempt_id, *, conn=None):
                           "WHERE attempt_id=? AND status='active'", (attempt_id,)).rowcount
 
 
-def usage(store, *, limits=None, conn=None):
+def usage(store, *, limits=None, conn=None, exclude_attempt=None):
+    """exclude_attempt: deixa de fora a reserva desse Attempt (reavaliar a carga dele com outro num_ctx)."""
     max_vram, max_ram = usable(limits)
     with _scope(store, conn) as db:
         _ensure(db)
         rows = db.execute('SELECT ' + COLS + " FROM contract_resources WHERE status='active' "
                           'ORDER BY created_at, request_id').fetchall()
-    active = [_receipt(r) for r in rows]
+    active = [_receipt(r) for r in rows if exclude_attempt is None or r[2] != exclude_attempt]
     vram_used = sum(r['vram_mb'] for r in active)
     ram_used = sum(r['ram_mb'] for r in active)
     return {'vram_used_mb': vram_used, 'ram_used_mb': ram_used,
