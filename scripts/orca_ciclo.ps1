@@ -216,16 +216,12 @@ function ConvertTo-CicloJson {
     return ($Estado | ConvertTo-Json -Depth 5)
 }
 
-# Modo jogo vale so se foi ligado depois do boot atual: reiniciar o PC devolve a fabrica
-# por padrao (o Orca abre no logon e a fabrica volta sem precisar do atalho).
-# Marca sem data legivel e tratada como valida (falha segura: nao acorda a GPU sozinha).
+# Modo jogo sobrevive ao reboot (pedido do dono em 26/12/2026): a fabrica so volta quando o dono
+# abre o Orca (transicao fechado -> aberto no -Watch) ou usa -SairModoJogo. $Boot fica so por
+# compatibilidade de assinatura.
 function Test-ModoJogoValido {
     param($Marca, $Boot)
-    if ($null -eq $Marca -or -not $Marca.ativo) { return $false }
-    if ($null -eq $Boot) { return $true }
-    $desde = [datetime]::MinValue
-    if (-not [datetime]::TryParse([string]$Marca.desde, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$desde)) { return $true }
-    return ($desde.ToUniversalTime() -ge ([datetime]$Boot).ToUniversalTime())
+    return ($null -ne $Marca -and [bool]$Marca.ativo)
 }
 
 # Entrada efetiva do ciclo: com modo jogo valido, o Orca conta como fechado.
@@ -249,13 +245,22 @@ function Get-ReparoAcao {
     return 'Lancar'
 }
 
+# Windows 11 com o Windows Terminal como terminal padrao ignora -WindowStyle Hidden: o powershell
+# abre uma janela de prompt visivel (comprovado em 26/12/2026, durante jogo). conhost.exe --headless
+# cria o console sem janela; o powershell vai como argumento.
+function Get-Conhost { return (Join-Path $env:WINDIR 'System32\conhost.exe') }
+function Get-ArgsSemJanela {
+    param([string] $PowerShell, [string] $Resto)
+    return "--headless `"$PowerShell`" $Resto"
+}
+
 # Atalhos da Area de Trabalho: powershell oculto chamando este script.
 function Get-AtalhosSpec {
     param([string] $Script, [string] $PowerShell = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))
     $base = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Script`""
     return @(
-        @{ nome = 'Modo jogo'; alvo = $PowerShell; args = "$base -ModoJogo -Notificar"; descricao = 'Pausa a fabrica (painel, gateway, Ollama, WSL) para liberar a GPU; o Orca continua aberto.' },
-        @{ nome = 'Voltar da fabrica'; alvo = $PowerShell; args = "$base -SairModoJogo -Notificar"; descricao = 'Sai do modo jogo: o guardiao sobe a fabrica de novo com o Orca aberto.' }
+        @{ nome = 'Modo jogo'; alvo = (Get-Conhost); args = (Get-ArgsSemJanela $PowerShell "$base -ModoJogo -Notificar"); descricao = 'Pausa a fabrica (painel, gateway, Ollama, WSL) para liberar a GPU; o Orca continua aberto.' },
+        @{ nome = 'Voltar da fabrica'; alvo = (Get-Conhost); args = (Get-ArgsSemJanela $PowerShell "$base -SairModoJogo -Notificar"); descricao = 'Sai do modo jogo: o guardiao sobe a fabrica de novo com o Orca aberto.' }
     )
 }
 
@@ -263,7 +268,7 @@ function Get-AtalhosSpec {
 function Get-AtalhoReparoSpec {
     param([string] $Script, [string] $PowerShell = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))
     $base = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Script`""
-    return @{ nome = 'Reparar Hermes ao fechar o Orca'; alvo = $PowerShell; args = "$base -AgendarReparoHermes -Notificar"; descricao = 'Agenda o reparar_hermes.ps1: o guardiao roda sozinho quando o Orca fechar e avisa ao terminar.' }
+    return @{ nome = 'Reparar Hermes ao fechar o Orca'; alvo = (Get-Conhost); args = (Get-ArgsSemJanela $PowerShell "$base -AgendarReparoHermes -Notificar"); descricao = 'Agenda o reparar_hermes.ps1: o guardiao roda sozinho quando o Orca fechar e avisa ao terminar.' }
 }
 
 # Texto seguro para o guardiao.log: uma linha, tamanho limitado, sem tokens nem valores de chave.
@@ -288,8 +293,8 @@ function Get-TarefaGuardiaoSpec {
         [string] $PowerShell = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))
     return @{
         nome = 'OrquestragemOrcaCiclo'
-        executavel = $PowerShell
-        argumentos = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Script`" -Watch"
+        executavel = (Get-Conhost)
+        argumentos = (Get-ArgsSemJanela $PowerShell "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Script`" -Watch")
         descricao = 'Guardiao: fabrica so roda com o Orca aberto (scripts/orca_ciclo.ps1 -Watch). Repete a cada ' + $RepeticaoMinutos + ' min para voltar sozinho se sair.'
         repeticaoMinutos = $RepeticaoMinutos
         multiplasInstancias = 'IgnoreNew'
@@ -459,7 +464,6 @@ function Get-ModoJogoAtual {
     if ($null -eq $m) { return @{ ativo = $false; forcar = $false } }
     if (-not (Test-ModoJogoValido -Marca $m -Boot (Get-BootEm))) {
         if (-not $DryRun) { Remove-Item -LiteralPath (Get-ModoJogoCaminho) -Force -ErrorAction SilentlyContinue }
-        Write-Host 'Modo jogo de um boot anterior: descartado, a fabrica volta.'
         return @{ ativo = $false; forcar = $false }
     }
     return @{ ativo = $true; forcar = [bool]$m.forcar }
@@ -996,6 +1000,15 @@ function Invoke-CicloPasso {
     param([hashtable] $Estado, [datetime] $Agora = (Get-Date))
     $orca = Test-OrcaAberto
     $jogo = Get-ModoJogoAtual
+    # Abrir o Orca (fechado -> aberto) desliga o modo jogo. A primeira volta so registra o estado,
+    # entao reiniciar o guardiao com o Orca ja aberto nao desliga nada.
+    if ($orca -and $jogo.ativo -and $Estado.ContainsKey('orca') -and -not $Estado.orca) {
+        if (-not $DryRun) { Remove-Item -LiteralPath (Get-ModoJogoCaminho) -Force -ErrorAction SilentlyContinue }
+        Write-GuardiaoEvento 'modo-jogo' 'modo jogo desligado: Orca aberto'
+        $jogo = @{ ativo = $false; forcar = $false }
+        $Estado.jogo = $false; $Estado.avisou = $false
+    }
+    $Estado.orca = $orca
     if ($jogo.ativo -ne [bool]$Estado.jogo) {
         Write-GuardiaoEvento 'modo-jogo' "modo jogo $(if ($jogo.ativo) { 'ligado' } else { 'desligado' })"
         $Estado.jogo = $jogo.ativo; $Estado.avisou = $false

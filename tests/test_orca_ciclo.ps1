@@ -219,7 +219,7 @@ $script:n += 7
 # Modo jogo: validade pelo boot e entrada efetiva (logica pura).
 $boot = [datetime]'2026-12-23T08:00:00Z'
 if (-not (Test-ModoJogoValido @{ ativo = $true; desde = '2026-12-23T09:00:00.0000000Z' } $boot)) { throw 'Marca do boot atual vale' }
-if (Test-ModoJogoValido @{ ativo = $true; desde = '2026-12-22T23:00:00.0000000Z' } $boot) { throw 'Marca de boot anterior nao vale' }
+if (-not (Test-ModoJogoValido @{ ativo = $true; desde = '2026-12-22T23:00:00.0000000Z' } $boot)) { throw 'Marca de boot anterior continua valendo' }
 if (Test-ModoJogoValido $null $boot) { throw 'Sem marca nao vale' }
 if (Test-ModoJogoValido @{ ativo = $false; desde = '2026-12-23T09:00:00.0000000Z' } $boot) { throw 'Marca inativa' }
 if (-not (Test-ModoJogoValido @{ ativo = $true; desde = 'lixo' } $boot)) { throw 'Data ilegivel mantem o modo jogo' }
@@ -234,6 +234,7 @@ $e = Get-CicloEntrada -OrcaAberto $true -ModoJogo $false -Forcar $false -TarefaM
 if (-not $e.aberto) { throw 'Sem modo jogo o Orca aberto conta' }
 $sp = @(Get-AtalhosSpec -Script 'C:\x\orca_ciclo.ps1' -PowerShell 'ps.exe')
 if (($sp | ForEach-Object { $_.nome }) -join '|' -ne 'Modo jogo|Voltar da fabrica') { throw 'Nomes dos atalhos' }
+if ($sp[0].alvo -notmatch 'System32\\conhost\.exe$' -or $sp[0].args -notmatch '^--headless "ps\.exe" ' -or $sp[1].args -notmatch '^--headless ') { throw "Atalhos sem conhost headless: $($sp[0].alvo) $($sp[0].args)" }
 if ($sp[0].args -notmatch '-WindowStyle Hidden' -or $sp[0].args -notmatch '-File "C:\\x\\orca_ciclo\.ps1" -ModoJogo' -or $sp[1].args -notmatch '-SairModoJogo') { throw "Args dos atalhos: $($sp[0].args)" }
 $script:n += 13
 
@@ -277,11 +278,25 @@ try {
     # Modo jogo ja parado: nada sobe nem para.
     $script:acoes = @(); Invoke-Voltas $st 210 230
     if ($script:acoes.Count -ne 0) { throw 'Modo jogo parado nao sobe nada' }
-    # Marca de um boot anterior e descartada: a fabrica volta.
+    # Marca de um boot anterior continua valendo: com o Orca seguindo aberto, nada sobe.
     $script:motorRodando = $false
-    Write-Sem-Bom -Caminho (Join-Path $EstadoDir 'modo-jogo.json') -Texto '{"ativo":true,"desde":"1999-01-01T00:00:00Z","forcar":false}'
+    $mj = Join-Path $EstadoDir 'modo-jogo.json'
+    Write-Sem-Bom -Caminho $mj -Texto '{"ativo":true,"desde":"1999-01-01T00:00:00Z","forcar":false}'
     Invoke-Voltas $st 235 235
-    if (($script:acoes -join ',') -ne 'start' -or (Test-Path (Join-Path $EstadoDir 'modo-jogo.json'))) { throw "Marca antiga deveria ser descartada: $($script:acoes -join ',')" }
+    if ($script:acoes.Count -ne 0 -or -not (Test-Path $mj)) { throw "Marca antiga deveria continuar: $($script:acoes -join ',')" }
+    # Orca fecha e reabre: abrir o Orca desliga o modo jogo e a fabrica sobe.
+    $script:orca = $false; Invoke-Voltas $st 236 236
+    if ($script:acoes.Count -ne 0 -or -not (Test-Path $mj)) { throw 'Orca fechado nao mexe no modo jogo' }
+    $script:orca = $true; Invoke-Voltas $st 237 237
+    if (($script:acoes -join ',') -ne 'start' -or (Test-Path $mj)) { throw "Abrir o Orca deveria desligar o modo jogo e subir: $($script:acoes -join ',')" }
+    if (-not (Select-String -LiteralPath (Join-Path $EstadoDir 'guardiao.log') -Pattern 'modo jogo desligado: Orca aberto' -Quiet)) { throw 'Desligamento pelo Orca fora do log' }
+    # Primeira volta de um guardiao novo com o Orca ja aberto: so registra, nao desliga.
+    Write-Sem-Bom -Caminho $mj -Texto '{"ativo":true,"desde":"1999-01-01T00:00:00Z","forcar":false}'
+    $st2 = @{ fechadoDesde = $null; avisou = $false; jogo = $false }
+    Invoke-CicloPasso -Estado $st2 -Agora $t0.AddSeconds(238) | Out-Null
+    if (-not (Test-Path $mj)) { throw 'Guardiao novo com o Orca aberto nao deveria desligar o modo jogo' }
+    Remove-Item -LiteralPath $mj -Force
+    $script:acoes = @()
     # Sem modo jogo e Orca fechado: o fluxo antigo segue (debounce e parada).
     $script:acoes = @(); $script:orca = $false
     Invoke-Voltas $st 240 270
@@ -354,7 +369,7 @@ try {
     if ($feitos.Count -ne 2) { throw "Atalhos criados: $($feitos.Count)" }
     $sh = New-Object -ComObject WScript.Shell
     $l = $sh.CreateShortcut((Join-Path $dirAt 'Modo jogo.lnk'))
-    if ($l.TargetPath -notmatch 'powershell\.exe$' -or $l.Arguments -notmatch 'orca_ciclo\.ps1" -ModoJogo' -or $l.Arguments -notmatch 'Hidden') { throw "Atalho Modo jogo: $($l.TargetPath) $($l.Arguments)" }
+    if ($l.TargetPath -notmatch 'conhost\.exe$' -or $l.Arguments -notmatch '^--headless ' -or $l.Arguments -notmatch 'orca_ciclo\.ps1" -ModoJogo' -or $l.Arguments -notmatch 'Hidden') { throw "Atalho Modo jogo: $($l.TargetPath) $($l.Arguments)" }
     $l = $sh.CreateShortcut((Join-Path $dirAt 'Voltar da fabrica.lnk'))
     if ($l.Arguments -notmatch '-SairModoJogo') { throw 'Atalho Voltar da fabrica' }
 } finally { Remove-Item -LiteralPath $dirAt -Recurse -ErrorAction SilentlyContinue }
@@ -447,7 +462,7 @@ if ((Get-ReparoAcao -Pendente $false -Andamento $false -AndamentoVivo $false -Or
 if ((Get-ReparoAcao -Pendente $true -Andamento $true -AndamentoVivo $true -OrcaFechado $false -CicloParado $false -GatewayVivo $false) -ne 'Aguardar') { throw 'Reparo vivo aguarda mesmo com Orca aberto' }
 if ((Get-ReparoAcao -Pendente $true -Andamento $true -AndamentoVivo $false -OrcaFechado $false -CicloParado $false -GatewayVivo $false) -ne 'Concluir') { throw 'Reparo terminado conclui' }
 $sr = Get-AtalhoReparoSpec -Script 'C:\x\orca_ciclo.ps1' -PowerShell 'ps.exe'
-if ($sr.args -notmatch '-WindowStyle Hidden' -or $sr.args -notmatch '-AgendarReparoHermes -Notificar$') { throw "Atalho do reparo: $($sr.args)" }
+if ($sr.alvo -notmatch 'conhost\.exe$' -or $sr.args -notmatch '^--headless "ps\.exe" ' -or $sr.args -notmatch '-WindowStyle Hidden' -or $sr.args -notmatch '-AgendarReparoHermes -Notificar$') { throw "Atalho do reparo: $($sr.args)" }
 $script:n += 8
 
 # Reparo agendado no -Watch com stub: Orca fecha -> para -> lanca uma vez; Orca reabre durante o
@@ -562,7 +577,7 @@ $cf = $def.Settings
 if ($cf.MultipleInstances -ne 'IgnoreNew' -or $cf.ExecutionTimeLimit -ne 'PT0S' -or $cf.DisallowStartIfOnBatteries -or $cf.StopIfGoingOnBatteries) { throw 'Configuracao da tarefa' }
 if ($cf.RestartCount -ne 3 -or $cf.RestartInterval -ne 'PT1M' -or $cf.RunOnlyIfIdle) { throw 'Reinicio/ociosidade' }
 $ac = $def.Actions[0]
-if ($ac.Execute -notmatch 'WindowsPowerShell\\v1\.0\\powershell\.exe$' -or $ac.Arguments -notmatch '-NonInteractive -WindowStyle Hidden' -or $ac.Arguments -notmatch '-File "C:\\x\\orca_ciclo\.ps1" -Watch$') { throw "Acao: $($ac.Arguments)" }
+if ($ac.Execute -notmatch 'System32\\conhost\.exe$' -or $ac.Arguments -notmatch '^--headless ".*WindowsPowerShell\\v1\.0\\powershell\.exe" ' -or $ac.Arguments -notmatch '-NonInteractive -WindowStyle Hidden' -or $ac.Arguments -notmatch '-File "C:\\x\\orca_ciclo\.ps1" -Watch$') { throw "Acao: $($ac.Arguments)" }
 if ($def.Principal.LogonType -ne 'Interactive' -or $def.Principal.RunLevel -ne 'Limited') { throw 'Principal da tarefa' }
 $out = & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot '../scripts/orca_ciclo.ps1') -InstalarTarefa -DryRun | Out-String
 if ($out -notmatch '\[DryRun\] registraria OrquestragemOrcaCiclo' -or $out -notmatch 'PT5M') { throw "DryRun da tarefa: $out" }
