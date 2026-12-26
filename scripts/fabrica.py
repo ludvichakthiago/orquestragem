@@ -7,7 +7,7 @@ argumento, e nunca sao impressos.
 Fluxo do gestor: create -> plan -> admit -> dispatch. O dispatch roteia pelo papel, abre o Attempt e
 o worktree e entrega ao executor (local: Ollama + diff + commit + confirm/report/snapshot/check;
 externo: brief + outbox, o executor faz report/snapshot/check, ou, com entrega por bundle, devolve o bundle
-e chama deliver; --executor claude: claude -p headless no
+e chama deliver; --executor claude|codex: claude -p ou codex exec headless no
 worktree e o motor commita e faz report/snapshot/check). O dispatch volta em ate --wait s (padrao 240) com
 decision=running e o motor segue sozinho; status --task ID diz fase, entrega, gate e tentativas usadas/max.
 Depois: review (outro agente) ->
@@ -201,6 +201,9 @@ def build(args):
         return dict(base, action='gate_review', agent_id=args.agent, token=read_text(args.token_file).strip(),
                     attempt_id=args.attempt, result=args.result, kind=args.kind,
                     criterion_ids=csv_list(args.criteria), notes=notes)
+    if cmd == 'review-packet':
+        return dict(base, action='review_packet', agent_id=args.agent, token=read_text(args.token_file).strip(),
+                    attempt_id=args.attempt)
     if cmd == 'gate-eval':
         return dict(base, action='gate_evaluate', task_id=args.task)
     if cmd == 'gate-apply':
@@ -275,7 +278,7 @@ def parser():
                    help='com --auto-dispatch: arquivo enviado ao executor local (repita, ate 8)')
     n.add_argument('--require-path', action='append', metavar='CAMINHO',
                    help='com --auto-dispatch: arquivo extra que o check exige no commit')
-    n.add_argument('--executor', choices=['brief', 'claude'], help='com --auto-dispatch: rota externa')
+    n.add_argument('--executor', choices=['brief', 'claude', 'codex'], help='com --auto-dispatch: rota externa')
     n.add_argument('--profile', help='com --auto-dispatch: perfil de check do dono (padrao tests)')
     n.add_argument('--request', help='id da requisicao; repetir com o mesmo id nao duplica a tarefa')
     rt = sub.add_parser('route', help='qual modelo/agente executa o papel (somente consulta)')
@@ -317,6 +320,10 @@ def parser():
     r.add_argument('--kind', choices=('review', 'report', 'acceptance'), default='review')
     r.add_argument('--criteria', default=''); rn = r.add_mutually_exclusive_group(required=True)
     rn.add_argument('--notes'); rn.add_argument('--notes-file')
+    rk = sub.add_parser('review-packet', help='somente leitura (revisor registrado): requisitos, criterios, '
+                                              'diff do entregavel e evidencias do check do Attempt')
+    rk.add_argument('--agent', required=True); rk.add_argument('--token-file', required=True)
+    rk.add_argument('--attempt', required=True)
     e = sub.add_parser('gate-eval', help='veredito do gate (somente leitura)')
     e.add_argument('--task', required=True)
     f = sub.add_parser('gate-apply', help='aplica o veredito: conclui, repara ou escala')
@@ -334,10 +341,11 @@ def parser():
                    help='arquivo do repositorio enviado ao executor local (repita, ate 8)')
     d.add_argument('--model', help='modelo do executor externo (ex.: claude-opus-5-5) ou, com --mechanical, '
                    'o coder local da allowlist (qwen2.5-coder:14b padrao, qwen3:30b-a3b)')
-    d.add_argument('--executor', choices=['brief', 'claude'],
-                   help='rota externa: brief (padrao, so escreve o brief e o outbox) ou claude (roda claude -p '
-                        'headless na assinatura dentro do worktree; o motor commita e roda o check). '
-                        'claude exige arquivos aprovados: --context, --require-path ou nomeados na tarefa')
+    d.add_argument('--executor', choices=['brief', 'claude', 'codex'],
+                   help='rota externa: brief (padrao, so escreve o brief e o outbox), claude (roda claude -p '
+                        'headless na assinatura dentro do worktree; o motor commita e roda o check) ou codex '
+                        '(codex exec headless, sandbox workspace-write sem rede; so dev/ux, assinatura codex). '
+                        'claude/codex exigem arquivos aprovados: --context, --require-path ou nomeados na tarefa')
     d.add_argument('--token-file', help='token do executor externo registrado (security)')
     d.add_argument('--require-path', action='append', metavar='CAMINHO',
                    help='arquivo que o check exige no commit entregue (alem dos criterios artifact); repita')

@@ -644,6 +644,44 @@ def check_artifacts(store, attempt_id, cwd, paths, *, criterion_ids, profile_arg
     return _write_own(store, attempt_id, deliverable, make_aux, make_evidence, text)
 
 
+REVIEW_DIFF_LIMIT = 200 * 1024  # bytes do diff entregue ao revisor externo (scripts/revisar_codex.py)
+_PACKET_SKIP = ('review', 'report', 'acceptance')  # atestados de outros revisores nao entram no pacote
+
+
+def review_packet(store, attempt_id, worktree_path):
+    """Somente leitura: o que um revisor independente precisa para julgar o entregavel atual.
+
+    Requisitos e criterios da tarefa, executor declarado, diff base..commit do deliverable (mascarado e
+    cortado em REVIEW_DIFF_LIMIT) e as Evidence de check do deliverable atual com a saida (ja mascarada).
+    Nada e gravado; o caminho do worktree vem do motor, nunca do chamador."""
+    with store.transaction() as conn:
+        attempt = _attempt(store, conn, attempt_id)
+        deliverable = current_deliverable(store, attempt_id, conn)
+        task = store.get(attempt['task_id'], conn)
+        evidence = []
+        for ev in _objects(store, conn, 'Evidence', attempt_id=attempt_id):
+            if ev['kind'] in _PACKET_SKIP or not any(r['id'] == deliverable['id'] for r in ev['artifact_refs']):
+                continue
+            try:
+                output = get_output_text(store, ev.get('output_ref') or '', conn)
+            except ContractError:
+                output = ''
+            evidence.append({'id': ev['id'], 'kind': ev['kind'], 'result': ev['result'],
+                             'criterion_ids': ev['criterion_ids'], 'exit_code': ev.get('exit_code'),
+                             'command': ev.get('command'), 'output': output})
+    commit, base = deliverable.get('commit'), deliverable.get('base_commit')
+    if not commit or not base:
+        raise ContractError('deliverable has no commit range')
+    raw = _git_bytes(worktree_path, 'diff', '--no-ext-diff', '--no-textconv', '--no-color', base, commit)
+    truncated = len(raw) > REVIEW_DIFF_LIMIT
+    diff = _mask(raw[:REVIEW_DIFF_LIMIT].decode('utf-8', 'replace'))
+    return {'attempt_id': attempt_id, 'task_id': task['id'], 'role': roles.role_of(task),
+            'requirements': task.get('requirements', []), 'acceptance_criteria': task.get('acceptance_criteria', []),
+            'executor': attempt['executor'], 'deliverable': {'id': deliverable['id'], 'commit': commit,
+                                                             'base_commit': base, 'digest': deliverable['digest']},
+            'diff': diff, 'diff_truncated': truncated, 'evidence': sorted(evidence, key=lambda e: e['id'])}
+
+
 def record_review(store, attempt_id, reviewer_id, result, criterion_ids, notes, *, kind='review',
                   reviewer_family=None, conn=None):
     """Record an independent attestation (review, report or acceptance) of the current deliverable.
@@ -672,7 +710,8 @@ def record_review(store, attempt_id, reviewer_id, result, criterion_ids, notes, 
         raise ContractError('self review forbidden: reviewer is the executing agent')
     task = store.get(attempt['task_id'], conn)
     roles.check_family(reviewer_family)
-    ok, why = roles.review_allowed(roles.role_of(task), roles.executor_family(attempt), reviewer_family)
+    ok, why = roles.review_allowed(roles.role_of(task), roles.executor_family(attempt), reviewer_family,
+                                   registered=reviewer_family is not None)
     if not ok:
         raise ContractError(why)
     notes_digest = _digest(text.encode('utf-8'))

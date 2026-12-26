@@ -78,9 +78,10 @@ def _fits(model, usage, active, limits):
     return (usage['vram_used_mb'] + vram <= max_vram and usage['ram_used_mb'] + ram <= max_ram)
 
 
-def _agent(role, agent, need, external_authorized, budget, providers=None):
+def _agent(role, agent, need, external_authorized, budget, providers=None, executor_only=False):
     family = roles_.AGENT_FAMILY[agent]
-    if family in roles_.PROFILES[role]['forbidden'] or family not in roles_.AVAILABLE_FAMILIES:
+    available = roles_.AVAILABLE_FAMILIES | (roles_.EXECUTOR_ONLY_FAMILIES if executor_only else frozenset())
+    if family in roles_.PROFILES[role]['forbidden'] or family not in available:
         return {'decision': 'wait', 'role': role, 'reason': 'agent %s unavailable for role %s' % (agent, role)}
     # providers (from live owner grants) narrows the authorization to grants for this very family.
     if not external_authorized or (providers is not None and family not in providers):
@@ -111,6 +112,13 @@ def _route_role(role, requirements, usage, active, limits, external_authorized, 
         if 'model' in out:
             out['cross_family'] = pick['cross_family']
         return out
+    agent = requirements.get('agent')
+    if agent is not None:
+        # executor pedido (dispatch --executor codex): so agente executor-only, papel dev/ux, nunca mecanico
+        if agent != roles_.CODEX_AGENT or role not in roles_.EXECUTOR_ONLY_ROLES \
+                or requirements.get('mechanical') is True or requirements.get('coder_model') is not None:
+            raise ValueError('agent %r nao vale para o papel %s' % (agent, role))
+        return _agent(role, agent, need, external_authorized, budget, providers, executor_only=True)
     local = profile['local']
     if role == 'dev' and requirements.get('mechanical') is not True:
         local = None

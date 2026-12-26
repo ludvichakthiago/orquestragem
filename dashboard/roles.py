@@ -20,6 +20,10 @@ LOCAL_FAMILIES = frozenset({'local-qwen', 'local-gemma', 'local-other'})
 # Codex esta declarado, mas ainda nao ha agente Codex disponivel na fabrica: familia indisponivel
 # nunca e aceita onde a familia importa (security e revisao cruzada).
 AVAILABLE_FAMILIES = frozenset({'local-qwen', 'local-gemma', 'local-other', 'claude'})
+# Revisor Codex (scripts/revisar_codex.py): vale SO como revisor de tarefa nao security e SO quando a
+# familia vem do registro do dono (agente registrado e autenticado, registered=True). Nome declarado,
+# autoria e revisao de security continuam recusando codex.
+REGISTERED_REVIEWER_FAMILIES = frozenset({'codex'})
 # Assinatura (cota fixa): o router dispensa o limite de tokens/orcamento, mas AINDA exige
 # external_authorized (concessao ativa do dono ou assinatura permanente em budget.py, criada so pelo
 # fabrica_admin.py). O limite de tokens vale so para familias de API paga por token.
@@ -31,6 +35,12 @@ SUBSCRIPTION_FAMILIES = frozenset({'claude', 'codex'})
 CROSS_FAMILY_REQUIRED = False
 
 CLAUDE_AGENT = 'claude'
+CODEX_AGENT = 'codex'
+# Codex so como EXECUTOR headless (dispatch --executor codex): autor de dev/ux nao mecanico, pedido
+# explicitamente. Continua fora de AVAILABLE_FAMILIES: nunca revisa, nunca e autor de security e nao
+# muda CROSS_FAMILY_REQUIRED.
+EXECUTOR_ONLY_FAMILIES = frozenset({'codex'})
+EXECUTOR_ONLY_ROLES = ('dev', 'ux')
 # Perfil por papel. 'local' = modelo local preferido; 'agent' = agente de assinatura;
 # 'forbidden' = familias que nunca podem ser autoras nem revisoras deste papel.
 PROFILES = {
@@ -172,16 +182,21 @@ def author_allowed(role, family, *, verified=False):
     return True, ''
 
 
-def review_allowed(role, author_family, reviewer_family):
-    """(ok, motivo). reviewer_family deve ser a registrada pelo dono (None se nao registrada)."""
+def review_allowed(role, author_family, reviewer_family, *, registered=False):
+    """(ok, motivo). reviewer_family deve ser a registrada pelo dono (None se nao registrada).
+
+    registered=True: a familia veio do registro de um agente autenticado (gate_review e o gate). So
+    assim REGISTERED_REVIEWER_FAMILIES (codex) contam como revisor nao local; security nao muda."""
     check_role(role)
     if role == 'security' and not _usable_non_local(reviewer_family):
         return False, 'security review requires a registered non-local, available reviewer'
+    pool = AVAILABLE_FAMILIES | REGISTERED_REVIEWER_FAMILIES if registered else AVAILABLE_FAMILIES
+    usable = reviewer_family is not None and reviewer_family not in LOCAL_FAMILIES and reviewer_family in pool
     # Trabalho de modelo local so e revisado por familia registrada NAO local, mesmo sem
     # CROSS_FAMILY_REQUIRED: um qwen local (hermes) revisando o coder local nao e independente.
-    if author_family in LOCAL_FAMILIES and not _usable_non_local(reviewer_family):
+    if author_family in LOCAL_FAMILIES and not usable:
         return False, 'local author requires a registered non-local reviewer family'
-    if CROSS_FAMILY_REQUIRED and (reviewer_family not in AVAILABLE_FAMILIES or author_family is None
+    if CROSS_FAMILY_REQUIRED and (reviewer_family not in pool or author_family is None
                                   or reviewer_family == author_family):
         return False, 'cross-family review required: reviewer family must differ from author'
     return True, ''

@@ -48,7 +48,7 @@ import auto_dispatch  # dependente liberada pela aprovacao do dono vai sozinha
 import dispatcher  # roadmap 1: o motor despacha tarefas admitidas (dashboard/dispatcher.py)
 from contracts import ContractError, actor_key
 
-ENGINE_OPS = ('capacity_check','rule_regression','incident_report','incident_list','rollback','rule_propose','rule_approve','rule_export','route','metrics_record','metrics_summary','budget_grant','budget_status','budget_call','context_save','context_briefing','integrate','package_build','package_approve','task_create','attempt_report','gate_snapshot','gate_check','gate_review','gate_evaluate','gate_apply','attempt_open','attempt_confirm','attempt_replace','worktree_create','worktree_base',
+ENGINE_OPS = ('capacity_check','rule_regression','incident_report','incident_list','rollback','rule_propose','rule_approve','rule_export','route','metrics_record','metrics_summary','budget_grant','budget_status','budget_call','context_save','context_briefing','integrate','package_build','package_approve','task_create','attempt_report','gate_snapshot','gate_check','gate_review','review_packet','gate_evaluate','gate_apply','attempt_open','attempt_confirm','attempt_replace','worktree_create','worktree_base',
               'resource_reserve','resource_release','resource_charge','resource_usage','handoff_check')
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -917,6 +917,10 @@ def engine(folder,op,req):
                 out['auto_artifact']=auto_artifact
             out['artifacts']=dispatcher.task_artifacts(value)
             return out
+    if op=='review_packet':  # somente leitura, so para revisor registrado e autenticado
+        owned(req.get('attempt_id'))
+        agent_registry.authenticate(store,req.get('agent_id'),req.get('token'),'reviewer')
+        return gate_checks.review_packet(store,req['attempt_id'],worktree_of(store.get(req['attempt_id']))[0])
     if op in ('gate_snapshot','gate_check','gate_review'):
         owned(req.get('attempt_id'))
         attempt=store.get(req['attempt_id'])
@@ -1123,7 +1127,7 @@ AGENT_OPS={
     'executor':frozenset({'attempt_confirm','attempt_report','gate_snapshot','gate_check','metrics_record',
                           'resource_reserve','resource_release','resource_charge','resource_usage',
                           'attempt_deliver'}),  # C5: entrega por bundle do proprio Attempt
-    'reviewer':frozenset({'gate_review'}),
+    'reviewer':frozenset({'gate_review','review_packet'}),
     'checker':frozenset({'check_claim','check_result'}),  # C6: fila do check remoto (dashboard/check_queue.py)
 }
 # Only the remote agent API serves these, with the authenticated checker; control() never exposes them.
@@ -1167,7 +1171,7 @@ def agent_control(req,agent_id,token):
         if (entry.get('kind')!='Attempt'
                 or actor_key(str((entry['data'].get('executor') or {}).get('agent') or ''))!=agent):
             raise AgentRefused('Tentativa de outro executor.')
-    if op=='gate_review':
+    if op in ('gate_review','review_packet'):
         req.update(agent_id=agent,token=token)
     if op=='context_save':
         req['author']=agent

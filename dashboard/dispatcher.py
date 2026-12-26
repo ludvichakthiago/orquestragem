@@ -14,6 +14,9 @@ worktree e entrega o trabalho a um adaptador de executor:
   assinatura, com cwd no worktree, so ferramentas de leitura/edicao, timeout e limite de voltas; o motor
   confere o que mudou (caminhos seguros e conjunto aprovado), gera o diff, aplica pelo mesmo apply_diff
   da rota local, commita e faz report/snapshot/check. Efeito 'claude_cli' no outbox.
+- codex CLI (`executor='codex'`, rota externa do agente codex, so dev/ux): `codex exec` headless na
+  assinatura, sandbox workspace-write sem rede, sem aprovacoes, efemero; mesmo fechamento do claude.
+  Efeito 'codex_cli' no outbox.
 
 Todas as operacoes de estado passam pelas mesmas acoes validadas do painel (`engine(op, req)`), entao
 papel, familia, orcamento, capacidade e gate continuam sendo verificados la. Falhas fecham o Attempt
@@ -87,6 +90,21 @@ CLAUDE_ENV_DROP = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_
                    'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
 CLAUDE_BIN = None  # None: ORQUESTRAGEM_CLAUDE_BIN, depois o PATH, depois a instalacao WinGet conhecida
 CLAUDE_OUTPUT = 4000
+# executor codex headless (assinatura ChatGPT, `codex exec`): mesmo fechamento do claude (o motor commita).
+# O codex nao tem ferramenta so de leitura/edicao: o shell dele existe, mas preso ao sandbox
+# workspace-write (escrita so no worktree, rede desligada) e sem aprovacoes (approval_policy=never: um
+# comando barrado volta como falha ao modelo, nunca escala para fora do sandbox).
+EFFECT_CODEX = 'codex_cli'
+CODEX_EXECUTOR = 'codex_cli'
+CODEX_AGENT = roles.CODEX_AGENT
+CODEX_TIMEOUT = 1200  # segundos para o codex exec terminar; depois a arvore do processo e encerrada
+# features do codex que alcancam fora do worktree (navegador, computador, apps/plugins/MCP remotos,
+# hooks do usuario, geracao de imagem): desligadas na linha de comando, valem mesmo com config.toml
+CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_use_external', 'in_app_browser',
+                  'computer_use', 'image_generation', 'hooks', 'memories', 'skill_mcp_dependency_install')
+CODEX_ENV_DROP = ('OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_ORGANIZATION',
+                  'OPENAI_PROJECT', 'AZURE_OPENAI_API_KEY') + CLAUDE_ENV_DROP
+CODEX_BIN = None  # None: ORQUESTRAGEM_CODEX_BIN, depois o PATH (shim npm resolvido para node + codex.js)
 
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
@@ -1623,7 +1641,7 @@ def interrupted(store, attempt):
     """Despachado por este motor, sem lease e sem nenhum efeito no outbox: caiu entre o confirm e o
     lease, entao nada externo aconteceu e o Attempt pode ser reconciliado sem reenvio."""
     return (attempt['state'] == 'dispatched' and 'lease_expires_at' not in attempt
-            and attempt['provider_refs'].get('executor') in ('ollama', 'external', CLAUDE_EXECUTOR)
+            and attempt['provider_refs'].get('executor') in ('ollama', 'external', CLAUDE_EXECUTOR, CODEX_EXECUTOR)
             and not _outbox_rows(store, attempt['id']))
 
 
@@ -2246,12 +2264,18 @@ def _kill_tree(proc):
 
 def run_claude(argv, prompt, cwd, timeout):
     """(codigo, stdout, stderr) do claude -p. Timeout encerra a arvore do processo e falha fechado."""
+    return run_cli(argv, prompt, cwd, timeout, claude_env(), 'claude', 'claude -p')
+
+
+def run_cli(argv, prompt, cwd, timeout, env, name, label):
+    """(codigo, stdout, stderr) de um CLI headless com o brief no stdin. Timeout encerra a arvore do
+    processo e falha fechado com '<name>_timeout'; executavel ausente vira '<name>_cli_missing'."""
     try:
         proc = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=claude_env(),
+                                stderr=subprocess.PIPE, env=env,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except OSError as exc:
-        raise DispatchFailure('claude_cli_missing', 'claude CLI nao executou: %s' % exc.__class__.__name__,
+        raise DispatchFailure(name + '_cli_missing', '%s CLI nao executou: %s' % (name, exc.__class__.__name__),
                               escalate=True) from None
     try:
         out, err = proc.communicate(prompt.encode('utf-8'), timeout=timeout)
@@ -2261,7 +2285,7 @@ def run_claude(argv, prompt, cwd, timeout):
             proc.communicate(timeout=30)
         except subprocess.TimeoutExpired:
             pass
-        raise DispatchFailure('claude_timeout', 'claude -p excedeu %ss; processo encerrado' % timeout,
+        raise DispatchFailure(name + '_timeout', '%s excedeu %ss; processo encerrado' % (label, timeout),
                               escalate=True) from None
     return proc.returncode, out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace')
 
@@ -2281,7 +2305,12 @@ def claude_result(stdout):
     return out
 
 
-def claude_brief(ctx, approved):
+CLAUDE_RULE_SHELL = '3. Nao ha shell: o motor faz o commit e roda o check do dono depois que voce terminar.'
+CODEX_RULE_SHELL = ('3. Seu shell roda num sandbox (escrita so neste worktree, sem rede) e nao ha aprovacoes: '
+                    'nao tente sair dele. O motor faz o commit e roda o check do dono depois que voce terminar.')
+
+
+def claude_brief(ctx, approved, shell_rule=CLAUDE_RULE_SHELL):
     lines = _brief_lines(ctx)
     lines += ['', '## Arquivos aprovados (somente estes podem mudar)'] + ['- ' + n for n in approved]
     history = ctx.get('history') or []
@@ -2292,7 +2321,7 @@ def claude_brief(ctx, approved):
     lines += ['', '## Regras', '',
               '1. Voce esta no worktree acima; leia e edite SOMENTE os arquivos aprovados, dentro dele.',
               '2. NAO rode git (nem commit, nem push), nao use rede e nao leia segredos.',
-              '3. Nao ha shell: o motor faz o commit e roda o check do dono depois que voce terminar.',
+              shell_rule,
               '4. Qualquer arquivo fora da lista aprovada faz o motor recusar a entrega inteira.',
               '5. Termine com um resumo curto do que mudou.', '']
     return '\n'.join(lines)
@@ -2322,7 +2351,7 @@ def collect_changes(worktree, base, approved):
     if ignored:
         raise PathRefused('executor criou arquivos ignorados: ' + ', '.join(sorted(ignored))[:200])
     if not changed:
-        raise NoChanges('claude terminou sem nenhuma mudanca no worktree')
+        raise NoChanges('o executor terminou sem nenhuma mudanca no worktree')
     paths = sorted(changed)
     for rel in paths:
         _inside(worktree, safe_relpath(rel))
@@ -2342,47 +2371,58 @@ def claude_adapter(ctx):
 
     O claude so edita arquivos; quem gera o diff, confere caminhos e conjunto aprovado, aplica com
     `git apply --check` e commita e o motor, pelo mesmo apply_diff da rota local."""
-    engine, store, attempt, worktree = ctx['engine'], ctx['store'], ctx['attempt'], ctx['worktree']
-    model, approved = attempt['executor']['model'], ctx['approved']
     binary = claude_binary()
     if not binary:
         raise DispatchFailure('claude_cli_missing', 'claude CLI nao encontrado', escalate=True)
-    text = claude_brief(ctx, approved)
+    model = ctx['attempt']['executor']['model']
+    return _cli_adapter(ctx, name='claude', label='claude -p', executor_id=CLAUDE_EXECUTOR, effect_kind=EFFECT_CLAUDE,
+                        author=CLAUDE_AGENT, timeout=CLAUDE_TIMEOUT, text=claude_brief(ctx, ctx['approved']),
+                        argv=claude_argv(binary, model), binary=binary,
+                        run=lambda argv, text, cwd, timeout, _out: run_claude(argv, text, cwd, timeout),
+                        result=lambda stdout, _out: claude_result(stdout),
+                        reason=lambda result: result.get('subtype'))
+
+
+def _cli_adapter(ctx, *, name, label, executor_id, effect_kind, author, timeout, text, argv, binary, run, result,
+                 reason, last_message=None):
+    """Fechamento comum dos executores CLI headless (claude, codex): brief ao lado do worktree, confirm,
+    lease, efeito no outbox, CLI no worktree, diff conferido, apply_diff/commit do motor e deliver()."""
+    engine, store, attempt, worktree = ctx['engine'], ctx['store'], ctx['attempt'], ctx['worktree']
+    model, approved = attempt['executor']['model'], ctx['approved']
     brief = Path(worktree).parent / ('a%d.brief.md' % attempt['number'])  # ao lado: o worktree fica limpo
     brief.write_text(text, encoding='utf-8')
-    argv = claude_argv(binary, model)
     flags = argv[len(binary):]
     confirmed = engine('attempt_confirm', {'attempt_id': attempt['id'], 'expected_revision': attempt['revision'],
-                                           'provider_refs': {'executor': CLAUDE_EXECUTOR,
+                                           'provider_refs': {'executor': executor_id,
                                                              'agent': attempt['executor']['agent'],
                                                              'brief': brief.name}})
-    leased = attempt_leases.claim(store, attempt['id'], ttl=int(CLAUDE_TIMEOUT) + 300)
-    token, effect = leased['fencing_token'], str(uuid.uuid5(uuid.UUID(attempt['id']), EFFECT_CLAUDE))
-    attempt_dispatch.begin_effect(store, attempt['id'], token, effect, EFFECT_CLAUDE,
+    leased = attempt_leases.claim(store, attempt['id'], ttl=int(timeout) + 300)
+    token, effect = leased['fencing_token'], str(uuid.uuid5(uuid.UUID(attempt['id']), effect_kind))
+    attempt_dispatch.begin_effect(store, attempt['id'], token, effect, effect_kind,
                                   {'model': model, 'brief_sha256': _sha(text), 'flags': flags,
                                    'approved': approved, 'worktree': str(worktree)})
     base = _git(worktree, 'rev-parse', 'HEAD').stdout.strip()
-    evidence = {'executor': CLAUDE_EXECUTOR, 'model': model, 'brief': str(brief), 'brief_sha256': _sha(text),
+    evidence = {'executor': executor_id, 'model': model, 'brief': str(brief), 'brief_sha256': _sha(text),
                 'flags': flags, 'approved': approved, 'base': base,
                 'previous_attempts': [h.get('attempt_id') for h in ctx.get('history') or []]}
     try:
-        code, stdout, stderr = run_claude(argv, text, worktree, CLAUDE_TIMEOUT)
+        code, stdout, stderr = run(argv, text, worktree, timeout, last_message)
     except DispatchFailure as exc:
         _discard(worktree, base)
         exc.evidence.update(evidence)
         raise
-    evidence.update(exit_code=code, result=claude_result(stdout), stderr_excerpt=_mask(stderr)[-1500:])
+    evidence.update(exit_code=code, result=result(stdout, last_message), stderr_excerpt=_mask(stderr)[-1500:])
     if code != 0:
         _discard(worktree, base)
-        raise DispatchFailure('claude_error', 'claude -p saiu com codigo %s (%s)' % (
-            code, evidence['result'].get('subtype') or 'sem resultado'), evidence=evidence)
+        raise DispatchFailure(name + '_error', '%s saiu com codigo %s (%s)' % (
+            label, code, reason(evidence['result']) or 'sem resultado'), evidence=evidence)
     attempt_dispatch.finish_effect(store, attempt['id'], token, effect, 'confirmed', 'sha256:' + _sha(stdout))
     try:
         diff, paths = collect_changes(worktree, base, approved)
         evidence.update(diff_sha256=_sha(diff), changed=paths)
-        applied = apply_diff(worktree, diff, author=CLAUDE_AGENT, allow_crlf=True,
-                             message='fabrica: tarefa %s tentativa %d (claude %s)' % (
-                                 attempt['task_id'][:8], attempt['number'], model))
+        applied = apply_diff(worktree, diff, author=author, allow_crlf=True,
+                             message='fabrica: tarefa %s tentativa %d (%s %s)' % (
+                                 attempt['task_id'][:8], attempt['number'], name, model))
     except ContractError as exc:
         _discard(worktree, base)
         if isinstance(exc, NoChanges):
@@ -2392,12 +2432,114 @@ def claude_adapter(ctx):
         escalate = isinstance(exc, PathRefused)
         raise DispatchFailure('path_escape' if escalate else 'bad_edit', str(exc), escalate=escalate,
                               evidence=evidence) from None
-    out = {'adapter': 'claude', 'agent': attempt['executor']['agent'], 'model': model, 'brief': str(brief),
-           'confirmed_revision': confirmed['revision'], 'claude': evidence['result']}
+    out = {'adapter': name, 'agent': attempt['executor']['agent'], 'model': model, 'brief': str(brief),
+           'confirmed_revision': confirmed['revision'], name: evidence['result']}
     return deliver(ctx, applied, evidence, out)
 
 
-ADAPTERS = {'local': local_adapter, 'external': external_adapter, 'claude': claude_adapter}
+def codex_binary():
+    """Executavel do codex CLI (lista argv), ou None. O shim npm do Windows (codex.cmd) vira
+    [node, codex.js]: assim o cmd.exe nao reinterpreta os argumentos. Nunca le credencial."""
+    if CODEX_BIN is not None:
+        return list(CODEX_BIN) if isinstance(CODEX_BIN, (list, tuple)) else [CODEX_BIN]
+    configured = os.environ.get('ORQUESTRAGEM_CODEX_BIN')
+    if configured:
+        return [configured] if Path(configured).is_file() else None
+    found = shutil.which('codex')
+    if not found:
+        return None
+    if found.lower().endswith(('.cmd', '.bat', '.ps1')):
+        script = Path(found).parent / 'node_modules' / '@openai' / 'codex' / 'bin' / 'codex.js'
+        node = shutil.which('node')
+        if node and script.is_file():
+            return [node, str(script)]
+    return [found]
+
+
+def codex_argv(binary, model, worktree, last_message):
+    """Flags de `codex exec --help` (codex-cli 0.179): exec e o modo nao interativo; --sandbox
+    workspace-write confina a escrita dos comandos ao worktree (-C); approval_policy=never (o exec nao
+    aceita -a) devolve ao modelo o comando barrado em vez de pedir aprovacao, entao nada escala; rede
+    do sandbox e busca web desligadas; --ephemeral nao grava sessao; --ignore-user-config e
+    --ignore-rules nao carregam config.toml nem regras execpolicy do usuario (o login continua em
+    CODEX_HOME); shell_environment_policy.inherit=core passa so o ambiente basico aos comandos;
+    --no-subagents e --disable cortam subagentes, navegador, computador, apps, plugins e hooks;
+    --json (eventos JSONL) e -o (ultima mensagem, fora do worktree) capturam a saida; '-' le o brief do
+    stdin. Valores sem aspas: o -c tenta TOML e, falhando, usa o texto literal. windows.sandbox=elevated
+    e obrigatorio: sem ele (--ignore-user-config descarta o do usuario) o Windows cai em read-only e
+    barra toda escrita (comprovado ao vivo em 26/12/2026: com ele escreve no worktree, sem rede e sem
+    escrita fora)."""
+    argv = list(binary) + ['exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--no-subagents',
+                           '--sandbox', 'workspace-write', '--cd', str(worktree),
+                           '-c', 'windows.sandbox=elevated',
+                           '-c', 'approval_policy=never',
+                           '-c', 'sandbox_workspace_write.network_access=false',
+                           '-c', 'web_search=disabled',
+                           '-c', 'shell_environment_policy.inherit=core']
+    for feature in CODEX_DISABLED:
+        argv += ['--disable', feature]
+    argv += ['--color', 'never', '--json', '--output-last-message', str(last_message)]
+    if model and model != CODEX_AGENT:
+        argv += ['--model', model]
+    return argv + ['-']
+
+
+def codex_env():
+    return {k: v for k, v in os.environ.items() if k not in CODEX_ENV_DROP and not k.startswith('CLAUDECODE')}
+
+
+def run_codex(argv, prompt, cwd, timeout, last_message=None):
+    return run_cli(argv, prompt, cwd, timeout, codex_env(), 'codex', 'codex exec')
+
+
+def codex_result(stdout, last_message=None):
+    """Resumo dos eventos JSONL do codex exec (tipos, uso do ultimo turno, erro) e a ultima mensagem."""
+    events = []
+    for line in stdout.splitlines():
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            events.append(data)
+    out = {'parsed': bool(events), 'events': len(events)}
+    if events:
+        out['last_type'] = str(events[-1].get('type'))
+    for event in events:
+        kind = event.get('type')
+        if kind == 'turn.completed' and isinstance(event.get('usage'), dict):
+            out['usage'] = {k: v for k, v in event['usage'].items() if type(v) is int}
+        elif kind in ('turn.failed', 'error'):
+            error = event.get('error') if isinstance(event.get('error'), dict) else event
+            out['error'] = _mask(str(error.get('message') or kind))[:500]
+    text = ''
+    if last_message is not None and Path(last_message).is_file():
+        text = Path(last_message).read_bytes().decode('utf-8', 'replace')
+    out['result_excerpt'] = _mask(text)[:CLAUDE_OUTPUT]
+    return out
+
+
+def codex_adapter(ctx):
+    """codex exec no worktree -> diff conferido -> apply_diff/commit do motor -> report/snapshot/check.
+    O codex nunca commita: o motor confere HEAD intacto, caminhos e conjunto aprovado e commita."""
+    binary = codex_binary()
+    if not binary:
+        raise DispatchFailure('codex_cli_missing', 'codex CLI nao encontrado', escalate=True)
+    attempt, worktree = ctx['attempt'], ctx['worktree']
+    last = Path(worktree).parent / ('a%d.codex-last.txt' % attempt['number'])  # fora do worktree
+    if last.exists():
+        last.unlink()
+    return _cli_adapter(ctx, name='codex', label='codex exec', executor_id=CODEX_EXECUTOR, effect_kind=EFFECT_CODEX,
+                        author=CODEX_AGENT, timeout=CODEX_TIMEOUT,
+                        text=claude_brief(ctx, ctx['approved'], CODEX_RULE_SHELL),
+                        argv=codex_argv(binary, attempt['executor']['model'], worktree, last), binary=binary,
+                        run=run_codex, result=codex_result, reason=lambda result: result.get('error'),
+                        last_message=last)
+
+
+ADAPTERS = {'local': local_adapter, 'external': external_adapter, 'claude': claude_adapter, 'codex': codex_adapter}
+CLI_EXECUTORS = {'claude': (claude_binary, 'claude CLI nao encontrado (PATH, ORQUESTRAGEM_CLAUDE_BIN ou WinGet)'),
+                 'codex': (codex_binary, 'codex CLI nao encontrado (PATH ou ORQUESTRAGEM_CODEX_BIN)')}
 
 
 # ---------------------------------------------------------------- despacho
@@ -2420,10 +2562,10 @@ def _options(req):
         raise ValueError('Campo inválido: criteria')
     require_paths(req)
     executor = req.get('executor')
-    if executor not in (None, 'brief', 'claude'):
+    if executor not in (None, 'brief', 'claude', 'codex'):
         raise ValueError('Campo inválido: executor')
-    if executor == 'claude' and mechanical:
-        raise ValueError('executor claude e a rota da assinatura: nao combina com mechanical')
+    if executor in ('claude', 'codex') and mechanical:
+        raise ValueError('executor %s e a rota da assinatura: nao combina com mechanical' % executor)
     return mechanical, complexity, profile, criteria
 
 
@@ -2539,6 +2681,8 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
         # dispatch --mechanical --model X: outro coder local, so da allowlist (o router confere e recusa
         # fora dela ou fora de dev); sem --model vale resource_policy.CODER_DEFAULT
         requirements['coder_model'] = req['model']
+    if req.get('executor') == 'codex':  # o router escolhe o agente codex (so executor, dev/ux, assinatura codex)
+        requirements['agent'] = CODEX_AGENT
     route = engine('route', {'task_id': task_id, 'task_kind': task['kind'], 'requirements': requirements})
     if route.get('decision') == 'wait':
         return dict(route, task_id=task_id, attempt_spent=False)
@@ -2548,19 +2692,22 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
                             in roles.PROFILES[role]['forbidden']):
         raise ContractError('role %s never runs on a local model' % role)  # defesa extra ao router
     approved = None
-    if req.get('executor') == 'claude':  # executor claude headless: so na rota externa da familia claude
-        if kind != 'external' or roles.family_of(executor['agent'], executor['model']) != 'claude':
-            raise ValueError('executor claude exige a rota externa da familia claude (sem --mechanical)')
-        kind = 'claude'
+    cli = req.get('executor')
+    if cli in CLI_EXECUTORS:  # executor headless: so na rota externa da propria familia (claude ou codex)
+        if kind != 'external' or executor['agent'] != {'claude': CLAUDE_AGENT, 'codex': CODEX_AGENT}[cli] \
+                or roles.family_of(executor['agent'], executor['model']) != cli:
+            raise ValueError('executor %s exige a rota externa da familia %s (sem --mechanical)' % (cli, cli))
+        kind = cli
         names = [safe_relpath(f) for f in req.get('context_files') or []]
         approved = approved_paths(task, names, require_paths(req))
         if not approved:  # recusa antes do open: nenhuma tentativa gasta
             return {'decision': 'refused', 'code': 'no_approved_paths', 'task_id': task_id, 'attempt_spent': False,
-                    'reason': 'executor claude precisa de arquivos aprovados: --context, --require-path ou '
-                              'arquivos nomeados na tarefa'}
-        if not claude_binary():
-            return {'decision': 'refused', 'code': 'claude_cli_missing', 'task_id': task_id, 'attempt_spent': False,
-                    'reason': 'claude CLI nao encontrado (PATH, ORQUESTRAGEM_CLAUDE_BIN ou WinGet)'}
+                    'reason': 'executor %s precisa de arquivos aprovados: --context, --require-path ou '
+                              'arquivos nomeados na tarefa' % cli}
+        find, missing = CLI_EXECUTORS[cli]
+        if not find():
+            return {'decision': 'refused', 'code': cli + '_cli_missing', 'task_id': task_id, 'attempt_spent': False,
+                    'reason': missing}
     elif kind == 'external' and bundle_delivery():  # entrega por bundle: mesmo conjunto aprovado da rota claude
         approved = approved_paths(task, [safe_relpath(f) for f in req.get('context_files') or []],
                                   require_paths(req))
@@ -2673,7 +2820,7 @@ def _dispatch_locked(store, project_id, task_id, req, mechanical, complexity, pr
     except Exception as exc:  # qualquer outra falha fecha o Attempt e escala, com evidencia
         return dict(out, **fail_closed(store, state, attempt['id'], DispatchFailure(
             'dispatch_error', '%s: %s' % (exc.__class__.__name__, _mask(str(exc))[:480]), escalate=True)))
-    if kind in ('local', 'claude') and out.get('report') == 'reported':
+    if kind in ('local', 'claude', 'codex') and out.get('report') == 'reported':
         out['reviewer'] = _reviewer(engine, task, attempt['id'], executor['agent'])
         out['decision'] = 'reported'
         out['next'] = 'revisao independente (review) e gate-apply por outro agente; o dispatcher nunca revisa'

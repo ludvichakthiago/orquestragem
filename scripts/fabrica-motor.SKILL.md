@@ -1,7 +1,7 @@
 ﻿---
 name: fabrica-motor
 description: Como gestor, divide o pedido do dono em tarefas do motor Orquestragem (criacao, plano, admissao) e DELEGA a execucao com dispatch; o executor do papel trabalha no worktree e a revisao independente e o quality gate ficam com outro agente. Use para qualquer tarefa que precise de entrega verificada ou troca de agente.
-version: 1.14.0
+version: 1.15.0
 platforms: [windows]
 ---
 
@@ -29,6 +29,7 @@ Um por chamada, sem cd, pipe ou redirecionamento. Prefixo: `python -I -B scripts
 - `plan`: prontas, esperando, capacidade; `task_revision` (use no `admit`) e `artifacts`.
 - `admit --task ID --revision N`: reserva a vaga. Guarde o `request_id`.
 - `dispatch --task ID`: o motor faz route, Attempt, worktree e chama o executor. `--mechanical` so para dev mecanico; `--context CAMINHO` (ate 8) arquivos que o coder local le; `--require-path CAMINHO` exige arquivo extra no commit. Formato do coder, diff e travas sao do MOTOR: voce nao escreve nem confere diff. Com `--mechanical` o motor solta seu modelo antes de carregar o coder (`gestor_release`). `--once` despacha a primeira admitida (ou a de `wait` com `next_retry_at` vencido); `--pending` lista as que aguardam executor externo. Security: `--token-file` e `--model`. JSON traz `task_revision`, `task_state`, `attempts_used`/`attempts_max`.
+  - `--executor codex` (dev/ux, sem `--mechanical`, com arquivos aprovados): `codex exec` headless no worktree, sandbox sem rede; exige assinatura codex do dono. O motor commita; revisor e outro agente.
   - NUNCA prende o terminal: espera ate 240 s (`--wait` ate 540; `--detach` volta na hora) e devolve `running` se continuar (~15 min com o check). Timeout do terminal nao aborta nem gasta tentativa. Nao use `--block`.
 - `status --task ID` (id ou 8 primeiros caracteres): `status`/`message` = `running` (fase `preparo`|`executor`|`entrega`|`check`), `delivered_awaiting_review`, `completed` (`gate.delivery_decision`), `blocked`, `repair`, `waiting_retry` (`wait.next_retry_at`), `awaiting_external`, `admitted`, `ready`, `stalled` (Attempt sem dispatch ativo: informe o dono). Tambem `gate.decision`, `last_dispatch` (com `check`), `attempts.used`/`attempts.max`, `next`.
 - `gate-eval --task ID`: veredito sem alterar nada.

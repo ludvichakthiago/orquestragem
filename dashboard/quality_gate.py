@@ -129,7 +129,7 @@ def _evaluate(catalog, project_id, task_id, agents=None):
         elif ev['kind'] in ATTESTATIONS and (
                 _reviewer_family(ev, agents, roles.role_of(task) == 'security')[1]
                 or not roles.review_allowed(roles.role_of(task), roles.executor_family(attempt),
-                                            _reviewer_family(ev, agents)[0])[0]):
+                                            _reviewer_family(ev, agents)[0], registered=True)[0]):
             # Family rule per role (security never reviewed by a local model; cross-family when on),
             # checked against the reviewer's CURRENT registry family.
             result['rejected_reviews'].append(ev['id'])

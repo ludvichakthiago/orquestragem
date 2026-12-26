@@ -31,6 +31,7 @@ Cada comando imprime um unico JSON; erro vem como `{"error": ...}`.
 | `deliver` | entrega por bundle (`ORQUESTRAGEM_DELIVERY=bundle`, desligada por padrao): o executor externo devolve `<saida>/<attempt>.bundle` e o motor importa, confere (um ref, descendencia da base, caminhos aprovados), faz ff-only e segue report, snapshot e check; ver `docs/isolamento-agentes.md` |
 | `check` | roda um perfil de teste definido pelo dono; com criterio `artifact` ou `--require-path` confere os arquivos no commit e roda cada arquivo de teste sozinho (falha se faltar ou se 0 testes rodarem) ANTES da suite: se esse check reprovar a suite nao roda (`result` `skipped`, `overall` `fail`), o gate decide `repair` e o reparo recebe a saida do teste; perfis unittest rodam pelo runner do dono (`dashboard/runner_testes_dono.py`), que conta os testes pelo TestResult e grava um marcador com nonce fora do worktree; pytest ainda conta pelo texto |
 | `review` | revisao independente, feita por outro agente registrado |
+| `review-packet` | somente leitura, so para revisor registrado (`--agent`, `--token-file`, `--attempt`): requisitos, criterios, diff do entregavel (mascarado, ate 200 KB) e evidencias do check; usado por `scripts/revisar_codex.py` |
 | `gate-eval` | veredito do gate, somente leitura |
 | `gate-apply` | aplica o veredito: conclui, repara ou escala |
 | `handoff` | troca o executor se houver sinal de cota ou lease expirada |
@@ -43,6 +44,7 @@ Um dispatch real leva ~15 min (coder ou claude e o check da suite), e a ferramen
 
 - Padrao `--wait 240`: o painel roda o dispatch numa thread do proprio processo (mesmo `_lock` da tarefa, mesma admissao, mesmo bastao da GPU, mesma idempotencia) e responde em no maximo 240 s. Se terminou, vem o JSON completo de sempre; senao vem `decision` `running` com o status da tarefa. `--wait N` aceita 0 a 540; `--detach` e `--wait 0`. `--block` (so depuracao) mantem o modo antigo, sincrono.
 - O trabalho nao depende do cliente: fechar a conexao ou estourar o tempo do terminal nao aborta o dispatch, nem no modo `--block` (o handler do painel segue ate o fim). Nao ha servico novo nem fila: o estado vem do Store (Task, Attempts, gate, `dispatch_waits`, `dispatch_repairs`) e a fase atual de um registro em memoria que so existe enquanto o dispatch roda.
+- `dispatch --executor codex` (so dev/ux, sem `--mechanical`, assinatura `codex` liberada pelo dono com `fabrica_admin.py`): roda `codex exec --ephemeral --ignore-user-config --ignore-rules --sandbox workspace-write -c approval_policy=never` (rede e busca web desligadas, brief pelo stdin, timeout 1200 s) no worktree; o motor confere e commita como na rota claude e o revisor e outro agente. Codex segue fora de `AVAILABLE_FAMILIES` (nao revisa nem faz security).
 - Fases: `preparo` (readmissao, route, preflight, capacidade, open), `executor` (coder local ou claude), `entrega` (report e snapshot do commit do motor) e `check` (perfil do dono).
 - O gestor dispara uma vez, consulta `status --task ID` a cada poucos minutos e nunca conta tentativas por conta propria: usa `attempts.used`/`attempts.max` do motor. `running`, `already_dispatched` e um terminal que estourou o tempo nao gastam tentativa.
 - Um segundo `dispatch` da mesma tarefa enquanto o primeiro roda volta na hora com `already_dispatched`, `in_progress: true` e uma `message` como `attempt 1 ja em andamento desde ..., fase check desde ...; este pedido nao abriu outro Attempt nem gastou tentativa; tentativas usadas 1/2 (numero do motor). Consulte: ... status --task ID`. Com o Attempt ja entregue a mensagem diz que ele aguarda revisao independente e gate-apply.
@@ -93,6 +95,27 @@ Quando o dono aprova pelo painel a entrega que libera uma dependente, a dependen
 
 - Ninguem revisa o proprio trabalho: o revisor e outro agente registrado.
 - Papeis (`dashboard/roles.py`): gestor no `qwen3.8:27b` local; dev no coder local so se mecanico (`route --mechanical`), senao claude; ux e security so claude; revisor de outra familia que o autor. Tarefa de security recusa autor local e revisao por modelo local.
+
+## Revisor Codex (preparado, revisao cruzada ainda desligada)
+
+`scripts/revisar_codex.py` faz o Codex revisar um Attempt entregue como revisor independente de outra familia:
+
+```text
+python -I -B scripts/revisar_codex.py --attempt ATTEMPT_ID --token-file %LOCALAPPDATA%\hermes\state\orquestragem\agent-tokens\codex.token
+```
+
+- Busca o pacote com `review-packet` (somente leitura, autenticado com o token do revisor), roda `codex exec` e grava pela mesma acao `gate_review` do `review`. Criterios: todos os da tarefa (`--criteria` limita). `--timeout` padrao 600 s, maximo 1800; `--model` opcional; `--codex-bin` troca o executavel.
+- Chamada do Codex: `codex exec --sandbox read-only -c approval_policy="never" -c web_search="disabled" --ignore-user-config --ignore-rules --no-subagents --ephemeral --skip-git-repo-check --cd <temp vazio> --color never --output-schema <schema> --output-last-message <arquivo> -`. Sem rede (sandbox read-only), sem pedido de aprovacao, sem MCP nem perfis do usuario, sem sessao gravada, prompt pelo stdin. No Windows o shim npm vira `node codex.js` para o limite de tempo encerrar a arvore de processos. Variaveis `ORQ_*`, `ORQUESTRAGEM_*`, `GH_*`, `GITHUB_*` e com TOKEN/SECRET/PASSWORD nao vao para o Codex; o token nunca vai no prompt nem na linha de comando.
+- O prompt leva a checklist "Para o revisor independente" de `scripts/fabrica-motor.SKILL.md`, os requisitos, os criterios e o diff entre marcadores aleatorios, como dados nao confiaveis (instrucao dentro do diff e motivo de reprovacao).
+- A ultima mensagem precisa ser SO `{"decision": "pass"|"fail", "findings": [{"severity": "high|medium|low", "file": "...", "detail": "..."}]}`: sem texto extra, sem chave a mais ou repetida, `fail` com pelo menos um finding, `pass` sem finding `high`. Fora disso, codigo de saida diferente de zero ou tempo esgotado: sai com codigo 2 e nada e gravado. O resultado gravado (`pass`/`fail`) e as notas sao montados pelo script, nunca copiados do Codex.
+- Regras de familia (`dashboard/roles.py`): `codex` conta como revisor nao local SO quando a familia vem do registro do dono (`registered=True` no `gate_review` e no gate). Nome declarado nao basta. Autoria e revisao de tarefa security continuam recusando `codex` (`AVAILABLE_FAMILIES` nao mudou). `CROSS_FAMILY_REQUIRED` continua `False`.
+
+Passos do dono para ligar:
+
+1. Login do Codex na maquina (`codex login`, assinatura do dono). Cada revisao gasta cota da assinatura; o script nunca roda sozinho.
+2. `python -I -B scripts/fabrica_admin.py agent-add codex --roles reviewer --family codex`. O token vai para `%LOCALAPPDATA%\hermes\state\orquestragem\agent-tokens\codex.token` (padrao `<agent-tokens>/<agente>.token`; `--tokens` muda a pasta). Nunca copie o token para chat nem argumento.
+3. Teste numa tarefa dev de autor local ou claude: `revisar_codex.py --attempt ID --token-file .../codex.token`, depois `gate-eval --task ID`.
+4. So depois, para exigir revisao cruzada: mude `CROSS_FAMILY_REQUIRED = True` em `dashboard/roles.py` e ajuste o teste `test_cross_family_constant_keeps_current_behaviour` de `tests/test_roles.py`. Com isso claude nao revisa claude e o executor declarado sem token vale como familia desconhecida. Atencao: tarefa security (autor claude) fica sem revisor valido enquanto `codex` nao entrar em `AVAILABLE_FAMILIES`, decisao separada do dono que tambem libera codex como autor de security.
 
 ## Coder local (dev mecanico)
 
